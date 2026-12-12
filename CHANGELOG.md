@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **No more piles of guessed headers:** a header that shows up later on a device you've set up is
+  added switched off again, and follows the device (hidden, or left alone, when its other zones are),
+  instead of being given 60 LEDs. A device listing more than 8 headers with no size gets no guesses at
+  all. Headers that were given a size by mistake (some controllers list dozens of channels) are
+  switched off and hidden again by themselves.
+
 ## 1.4.6 — 2026-11-27
 
 - **Counted strips stop saying "guessed":** after *Count LEDs* on a strip Iridia had given 60 LEDs, its

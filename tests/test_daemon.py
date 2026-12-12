@@ -1385,3 +1385,47 @@ def test_zone_size_limits_are_read_with_either_openrgb_client():
     dev = NS(data=NS(zones=[NS(leds_min=1, leds_max=120)]))
     assert _limits(dev, 0, NS(name="ARGB 1")) == {"leds_min": 1, "leds_max": 120}
     assert _limits(NS(), 3, NS()) == {"leds_min": 0, "leds_max": 0}
+
+
+def test_a_zone_appearing_on_a_known_device_isnt_guessed(d):
+    """A zone OpenRGB starts reporting on a device you've set up is added off, not resized: guessing
+    there lit dozens of channels a controller listed."""
+    d.openrgb.resizable = True
+    d.openrgb.real = {"Board": ["ARGB 1", "ARGB 2"]}
+    d.config.set(("devices", "Board"), {"enabled": True, "zones": {
+        "ARGB 1": {"enabled": False, "hands_off": True, "hidden": True, "led_count": 20}}})
+    d._autoadd_devices()
+    z = d.config.get(("devices", "Board", "zones", "ARGB 2"))
+    assert d.openrgb.resized == []
+    assert not z["enabled"] and z["unsized"] and not z.get("size_guessed")
+    assert z["hands_off"] and z["hidden"]           # like the device's other zones
+
+
+def test_a_device_listing_many_unsized_headers_gets_no_guesses(d):
+    d.openrgb.resizable = True
+    d.openrgb.real = {"Hub": [f"Header {i}" for i in range(1, d.MAX_GUESSED_ZONES + 2)]}
+    d._autoadd_devices()
+    zones = d.config.get(("devices", "Hub", "zones"))
+    assert d.openrgb.resized == []
+    assert all(not zc["enabled"] and zc["unsized"] for zc in zones.values())
+
+
+def test_headers_guessed_by_mistake_are_hidden_again(d):
+    many = {f"Addressable RGB Header {i}": {"enabled": True, "led_count": 60, "hw_size": 60, "size_guessed": True}
+            for i in range(3, 52)}
+    many["Addressable RGB Header 1"] = {"enabled": True, "led_count": 30}
+    alone = {"Aura 1": {"enabled": False, "hands_off": True, "led_count": 10},
+             "Aura 2": {"enabled": True, "led_count": 60, "hw_size": 60, "size_guessed": True}}
+    fine = {"ARGB 1": {"enabled": True, "led_count": 60, "hw_size": 60, "size_guessed": True}}
+    d.config.set("devices", {"Board": {"enabled": True, "zones": many},
+                             "Asus": {"enabled": True, "zones": alone},
+                             "Fresh": {"enabled": True, "zones": fine}})
+    d._migrate_guessed_zones()
+    zones = d.config.get(("devices", "Board", "zones"))
+    bad = [zc for z, zc in zones.items() if z != "Addressable RGB Header 1"]
+    assert all(not zc["enabled"] and zc["hidden"] and not zc["size_guessed"] and "hw_size" not in zc for zc in bad)
+    assert zones["Addressable RGB Header 1"]["enabled"] and not zones["Addressable RGB Header 1"].get("hidden")
+    a2 = d.config.get(("devices", "Asus", "zones", "Aura 2"))
+    assert not a2["enabled"] and a2["hidden"]
+    f1 = d.config.get(("devices", "Fresh", "zones", "ARGB 1"))      # a real fresh-install guess stays
+    assert f1["enabled"] and f1["size_guessed"]

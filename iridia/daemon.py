@@ -353,6 +353,7 @@ class Daemon:
         self.logger.info(f"Log file: {self.config.get('logging.file_path')} (enabled={self.config.get('logging.enabled')})")
 
         self._migrate_patterns()
+        self._migrate_guessed_zones()
         self.logger.info(f"Started by: {self.started_by}")
         threading.Thread(target=self._migrate_openrgb_unit, daemon=True, name="openrgb-migrate").start()
         self.ipc.start()
@@ -1266,6 +1267,7 @@ class Daemon:
         if self._asleep and (connected or not self.openrgb.client):
             self._sleep_sent.set()          # dark LEDs sent (or nothing to send to)
 
+    MAX_GUESSED_ZONES = 8         # a device with more unsized headers than this gets no guesses
     GUESSED_SIZE = 60            # LEDs for a header OpenRGB reports no size for, until it's counted
     SETTLE_RESEND_SEC = 3.0      # after (re)connecting, send everything once more after this long
 
@@ -1365,11 +1367,27 @@ class Daemon:
                              "(Count LEDs sets the real number)")
             return n
 
-        def fresh_zone(dname, z):
-            n = guess(dname, z)
+        def fresh_zone(dname, z, may_guess=True):
+            n = guess(dname, z) if may_guess else 0
             if not n:
                 return fresh(z["led_count"], z["led_count"] > 0)
             return dict(fresh(n), hw_size=n, size_guessed=True)
+
+        def guessable(dev) -> bool:
+            """Only a few headers are guessed at once: a controller listing many unsized ones (some
+            report every channel they could drive) would otherwise light dozens of strips that
+            aren't there."""
+            empty = [z for z in dev["zones"] if not z["led_count"] and z.get("leds_max", 0) > z.get("leds_min", 0)]
+            return len(empty) <= self.MAX_GUESSED_ZONES
+
+        def like_siblings(zc, siblings):
+            """A zone appearing on a device you set up follows the device: hidden or left alone
+            when all its other zones are."""
+            others = [o for o in siblings.values() if isinstance(o, dict)]
+            for flag in ("hands_off", "hidden"):
+                if others and all(o.get(flag) for o in others):
+                    zc[flag] = True
+            return zc
 
         # Known devices: zones that appeared later get added; a zone that had no size
         # (and that we switched off for that reason) is switched on once it has one.
@@ -1385,7 +1403,8 @@ class Daemon:
             for z in dev["zones"]:
                 zc = zcfgs.get(z["name"])
                 hw = _hw_size(zc)
-                if hw and not z["led_count"] and (dev["name"], z["name"]) not in self._resized:
+                if hw and not z["led_count"] and not zc.get("hands_off") and not cfg.get("hands_off") \
+                        and (dev["name"], z["name"]) not in self._resized:
                     self._resized.add((dev["name"], z["name"]))     # once per connection
                     if not self.openrgb.resize_zone(dev["name"], z["name"], hw):
                         self.logger.info(f"'{dev['name']}/{z['name']}' lost its size in OpenRGB; "
@@ -1393,7 +1412,9 @@ class Daemon:
                         self._last_sent = {}
                         self._needs_update = True
                 if zc is None:
-                    added_zones[(dev["name"], z["name"])] = fresh_zone(dev["name"], z)
+                    # a zone appearing later is added off until it has a size: guessing here could light
+                    # (and resize) headers on a device you've hidden or left to other software
+                    added_zones[(dev["name"], z["name"])] = like_siblings(fresh_zone(dev["name"], z, False), zcfgs)
                     self.logger.info(f"'{dev['name']}' has a new zone '{z['name']}' ({z['led_count']} LEDs); added")
                 elif isinstance(zc, dict) and zc.get("unsized") and z["led_count"] > 0:
                     sized[(dev["name"], z["name"])] = z["led_count"]
@@ -1405,7 +1426,8 @@ class Daemon:
             if dev["zones"]:
                 # Zones OpenRGB reports with 0 LEDs (an ARGB header nobody has sized yet) are
                 # added switched off, so they show up and can be sized from the window.
-                zones = {z["name"]: fresh_zone(dev["name"], z) for z in dev["zones"]}
+                ok = guessable(dev)
+                zones = {z["name"]: fresh_zone(dev["name"], z, ok) for z in dev["zones"]}
                 added_devs[dev["name"]] = {"enabled": True, "zones": zones}
                 empty = sum(1 for zc in zones.values() if zc.get("unsized"))
                 self.logger.info(f"Found new device '{dev['name']}' with {len(zones)} zone(s)"
@@ -3952,6 +3974,35 @@ class Daemon:
         return {"ok": True}
 
     @_config_locked
+    def _migrate_guessed_zones(self):
+        """1.4.5 and 1.4.6 gave every new unsized header 60 LEDs, also zones that appeared later on a
+        device you had set up, and with no limit: a controller listing dozens of channels got dozens of
+        lit strips. A device with more guessed zones than a fresh install guesses, or whose other zones
+        are all hidden or left alone, gets them switched off and hidden again (they keep their place; Count LEDs or the ⋮ menu brings one back)."""
+        with self.config.lock:
+            devices = self.config.get("devices", {})
+            if not isinstance(devices, dict):
+                return
+            changed = []
+            for dname, dev in devices.items():
+                zones = dev.get("zones") if isinstance(dev, dict) else None
+                if not isinstance(zones, dict):
+                    continue
+                guessed = [z for z, zc in zones.items() if isinstance(zc, dict) and zc.get("size_guessed")]
+                rest = [zc for z, zc in zones.items() if isinstance(zc, dict) and z not in guessed]
+                left_alone = bool(rest) and (all(zc.get("hands_off") for zc in rest)
+                                             or all(zc.get("hidden") for zc in rest))
+                if not guessed or (len(guessed) <= self.MAX_GUESSED_ZONES and not left_alone):
+                    continue
+                for z in guessed:
+                    zones[z].update(enabled=False, hidden=True, size_guessed=False)
+                    zones[z].pop("hw_size", None)
+                changed.append(f"{dname} ({len(guessed)})")
+            if changed:
+                self.config.set("devices", devices)
+        if changed:
+            self.logger.info(f"Hid headers that were given a guessed size by mistake: {', '.join(changed)}")
+
     def _migrate_patterns(self):
         """Animated patterns were removed; zones that used one become solid."""
         devices = self.config.get("devices", {})

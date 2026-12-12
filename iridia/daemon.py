@@ -305,6 +305,8 @@ class Daemon:
         self._last_sent: dict[str, str] = {}
         self._openrgb_epoch = 0
         self._resized: set = set()      # headers given their size again since OpenRGB (re)connected
+        self._resized_at: dict = {}     # device -> when Iridia last resized one of its headers by itself
+        self._no_resize: set = set()    # devices that grow a zone when a header is resized (also in config)
         self._settle_resend_at: float | None = None
         self._start_time = time.time()
         self._orgb = openrgb_server.Supervisor()
@@ -1267,6 +1269,7 @@ class Daemon:
         if self._asleep and (connected or not self.openrgb.client):
             self._sleep_sent.set()          # dark LEDs sent (or nothing to send to)
 
+    RESIZE_WATCH_SEC = 120.0      # new zones this soon after Iridia resized a header: the resize made them
     MAX_GUESSED_ZONES = 8         # a device with more unsized headers than this gets no guesses
     GUESSED_SIZE = 60            # LEDs for a header OpenRGB reports no size for, until it's counted
     SETTLE_RESEND_SEC = 3.0      # after (re)connecting, send everything once more after this long
@@ -1356,9 +1359,10 @@ class Daemon:
             start at 0) lights nothing. Give it a size so the first run lights up: more LEDs
             than the strip has costs nothing, fewer leaves its end dark. Count LEDs sets it right."""
             lo, hi = z.get("leds_min", 0), z.get("leds_max", 0)
-            if z["led_count"] or hi <= max(lo, 0):
-                return 0                    # sized already, or not resizable
+            if z["led_count"] or hi <= max(lo, 0) or no_resize(dname):
+                return 0                    # sized already, not resizable, or resizing it misbehaves
             n = max(lo, 1, min(hi, self.GUESSED_SIZE))
+            self._resized_at[dname] = time.monotonic()
             err = self.openrgb.resize_zone(dname, z["name"], n)
             if err:
                 self.logger.info(f"'{dname}/{z['name']}' has no size and couldn't be given one: {err}")
@@ -1366,6 +1370,10 @@ class Daemon:
             self.logger.info(f"'{dname}/{z['name']}' had no size; gave it {n} LEDs so it lights up "
                              "(Count LEDs sets the real number)")
             return n
+
+        def no_resize(dname) -> bool:
+            dc = devices.get(dname)
+            return dname in self._no_resize or (isinstance(dc, dict) and bool(dc.get("no_auto_resize")))
 
         def fresh_zone(dname, z, may_guess=True):
             n = guess(dname, z) if may_guess else 0
@@ -1393,6 +1401,7 @@ class Daemon:
         # (and that we switched off for that reason) is switched on once it has one.
         # A header Iridia sized that OpenRGB forgot again (it restarted) gets its size back.
         added_zones, sized = {}, {}         # what this pass changes, merged into the config at the end
+        dropped, flagged = {}, set()
         for dev in found:
             cfg = devices.get(dev["name"])
             zcfgs = cfg.get("zones") if isinstance(cfg, dict) else None
@@ -1400,12 +1409,28 @@ class Daemon:
                 continue
             if not any(z["name"] in zcfgs for z in dev["zones"]):
                 continue                    # nothing matches: _reconcile_zones adopts the real zones
+            reported = {z["name"] for z in dev["zones"]}
+            gone = [zn for zn, zc in zcfgs.items() if isinstance(zc, dict) and zc.get("phantom") and zn not in reported]
+            if gone:
+                dropped[dev["name"]] = gone     # zones OpenRGB listed by mistake, gone again (it restarted)
+            new_here = [z for z in dev["zones"] if z["name"] not in zcfgs]
+            at = self._resized_at.get(dev["name"])
+            if new_here and at is not None and time.monotonic() - at < self.RESIZE_WATCH_SEC \
+                    and not no_resize(dev["name"]):
+                # zones appeared right after Iridia resized a header: this controller adds a zone each
+                # time one is resized (an OpenRGB driver bug). Never resize it by itself again.
+                self._no_resize.add(dev["name"])
+                flagged.add(dev["name"])
+                self.logger.warning(f"'{dev['name']}' listed {len(new_here)} new zone(s) right after Iridia "
+                                    "resized one of its headers; Iridia won't resize its headers by itself again "
+                                    "(Count LEDs still can). Restarting OpenRGB clears the extra zones.")
             for z in dev["zones"]:
                 zc = zcfgs.get(z["name"])
                 hw = _hw_size(zc)
                 if hw and not z["led_count"] and not zc.get("hands_off") and not cfg.get("hands_off") \
-                        and (dev["name"], z["name"]) not in self._resized:
+                        and not no_resize(dev["name"]) and (dev["name"], z["name"]) not in self._resized:
                     self._resized.add((dev["name"], z["name"]))     # once per connection
+                    self._resized_at[dev["name"]] = time.monotonic()
                     if not self.openrgb.resize_zone(dev["name"], z["name"], hw):
                         self.logger.info(f"'{dev['name']}/{z['name']}' lost its size in OpenRGB; "
                                          f"set it to {hw} LEDs again")
@@ -1419,7 +1444,15 @@ class Daemon:
                 elif isinstance(zc, dict) and zc.get("unsized") and z["led_count"] > 0:
                     sized[(dev["name"], z["name"])] = z["led_count"]
                     self.logger.info(f"'{dev['name']}/{z['name']}' now has {z['led_count']} LEDs; switched on")
-        if not new and not added_zones and not sized:
+        # A batch of new zones on one device (more than a fresh install would guess) is a controller
+        # listing channels it doesn't have: they come in hidden, so the Devices page isn't buried.
+        per_dev = {}
+        for (d, _z) in added_zones:
+            per_dev[d] = per_dev.get(d, 0) + 1
+        for (d, _z), zc in added_zones.items():
+            if per_dev[d] > self.MAX_GUESSED_ZONES or d in flagged or d in self._no_resize:
+                zc.update(hidden=True, phantom=True)
+        if not new and not added_zones and not sized and not dropped and not flagged:
             return
         added_devs = {}
         for dev in new:
@@ -1428,6 +1461,10 @@ class Daemon:
                 # added switched off, so they show up and can be sized from the window.
                 ok = guessable(dev)
                 zones = {z["name"]: fresh_zone(dev["name"], z, ok) for z in dev["zones"]}
+                if not ok:
+                    for zc in zones.values():
+                        if zc.get("unsized"):
+                            zc["hidden"] = True     # dozens of empty channels: out of the way, still listed
                 added_devs[dev["name"]] = {"enabled": True, "zones": zones}
                 empty = sum(1 for zc in zones.values() if zc.get("unsized"))
                 self.logger.info(f"Found new device '{dev['name']}' with {len(zones)} zone(s)"
@@ -1458,6 +1495,14 @@ class Daemon:
                     zc.update(led_count=n, enabled=True)
             for d, dc in added_devs.items():
                 cur.setdefault(d, dc)
+            for d in flagged:
+                if isinstance(cur.get(d), dict):
+                    cur[d]["no_auto_resize"] = True
+            for d, names in dropped.items():
+                zones = cur.get(d, {}).get("zones") if isinstance(cur.get(d), dict) else None
+                for zn in names if isinstance(zones, dict) else ():
+                    zones.pop(zn, None)
+                self.logger.info(f"'{d}': removed {len(names)} zone(s) OpenRGB no longer lists")
             self.config.set("devices", cur)
         self._last_sent = {}
         self._needs_update = True
@@ -2402,12 +2447,26 @@ class Daemon:
         # the sizes Iridia gave headers stay known, so they're set again if OpenRGB forgets them
         sizes = {(d, z): _hw_size(zc) for d, dc in devices.items() if isinstance(dc, dict)
                  for z, zc in (dc.get("zones") or {}).items() if _hw_size(zc)}
+        # what Iridia learned about a controller stays too: that resizing its headers adds zones, and
+        # which zones those were (still listed until OpenRGB restarts)
+        no_resize = {d for d, dc in devices.items() if isinstance(dc, dict) and dc.get("no_auto_resize")}
+        phantoms = {(d, z) for d, dc in devices.items() if isinstance(dc, dict)
+                    for z, zc in (dc.get("zones") or {}).items() if isinstance(zc, dict) and zc.get("phantom")}
+        self._no_resize |= no_resize
         self.config.set("devices", {k: v for k, v in devices.items() if isinstance(v, dict) and v.get("net")})
         self._resized.clear()
         self._autoadd_devices(found)
         for (d, z), n in sizes.items():
-            if self._zone_exists(d, z) and not self._zone_cfg(d, z).get("hw_size"):
+            if self._zone_exists(d, z) and not self._zone_cfg(d, z).get("hw_size") and (d, z) not in phantoms:
                 self.config.set(self._zone_config_path(d, z, "hw_size"), n)
+        for d in no_resize:
+            if d in self.config.devices:
+                self.config.set(("devices", d, "no_auto_resize"), True)
+        for d, z in phantoms:
+            if self._zone_exists(d, z):
+                zc = dict(self._zone_cfg(d, z), enabled=False, hidden=True, phantom=True, size_guessed=False)
+                zc.pop("hw_size", None)
+                self.config.set(("devices", d, "zones", z), zc)
         self._last_sent = {}
         self._needs_update = True
         self.logger.info(f"Strips reset to defaults ({len(found)} OpenRGB device(s))")
@@ -3994,9 +4053,14 @@ class Daemon:
                                              or all(zc.get("hidden") for zc in rest))
                 if not guessed or (len(guessed) <= self.MAX_GUESSED_ZONES and not left_alone):
                     continue
+                many = len(guessed) > self.MAX_GUESSED_ZONES
                 for z in guessed:
                     zones[z].update(enabled=False, hidden=True, size_guessed=False)
                     zones[z].pop("hw_size", None)
+                    if many:
+                        zones[z]["phantom"] = True     # removed once OpenRGB stops listing it
+                if many:
+                    dev["no_auto_resize"] = True         # resizing its headers is what made them
                 changed.append(f"{dname} ({len(guessed)})")
             if changed:
                 self.config.set("devices", devices)

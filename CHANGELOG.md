@@ -2,11 +2,16 @@
 
 ## Unreleased
 
-- **No more piles of guessed headers:** a header that shows up later on a device you've set up is
-  added switched off again, and follows the device (hidden, or left alone, when its other zones are),
-  instead of being given 60 LEDs. A device listing more than 8 headers with no size gets no guesses at
-  all. Headers that were given a size by mistake (some controllers list dozens of channels) are
-  switched off and hidden again by themselves.
+- **Fixed: dozens of fake "Addressable RGB Header" zones.** On some boards, resizing a header makes
+  OpenRGB list one more, empty zone. Iridia sized that one too, which added another, and so on. Now:
+  - a zone that appears on a device you've set up is added switched off, not sized, and follows the
+    device (hidden, or left alone, when its other zones are);
+  - when zones appear right after Iridia resized one of a device's headers, Iridia stops resizing that
+    device's headers by itself (Count LEDs still can) and hides the extra zones;
+  - a device listing more than 8 headers with no size gets no guesses;
+  - the extra zones already made are switched off and hidden when Iridia starts, and removed once
+    OpenRGB stops listing them (restarting OpenRGB clears them);
+  - Diagnostics say when a device is left alone this way.
 
 ## 1.4.6 — 2026-11-27
 

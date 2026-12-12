@@ -63,7 +63,8 @@ def run_checks(status: dict, socket_reachable: bool) -> list[Check]:
                 continue
             real_zones = [z["name"] for z in real[dname].get("zones", [])]
             cfg_zones = list(dcfg.get("zones", {}).keys())
-            bad = [z for z in cfg_zones if z not in real_zones]
+            bad = [z for z in cfg_zones if z not in real_zones
+                   and not (dcfg.get("zones") or {}).get(z, {}).get("phantom")]     # extra zones, gone again
             if bad:
                 checks.append(Check(
                     f"Zones of '{dname}'", False,
@@ -96,6 +97,14 @@ def run_checks(status: dict, socket_reachable: bool) -> list[Check]:
                     ", ".join(f"{zn} ({zcfgs[zn].get('led_count')} LEDs)" for zn in guessed)
                     + ": set by Iridia, not counted",
                     "If a strip isn't lit to the end, or is shorter, click Count LEDs on its card."))
+            if dcfg.get("no_auto_resize"):
+                n_extra = sum(1 for zc in (dcfg.get("zones") or {}).values()
+                              if isinstance(zc, dict) and zc.get("phantom"))
+                checks.append(Check(
+                    f"Resizing '{dname}'", None,
+                    "OpenRGB listed extra zones after Iridia resized one of its headers, so Iridia doesn't "
+                    "resize them by itself any more" + (f" ({n_extra} extra zone(s) hidden)" if n_extra else ""),
+                    "Restart OpenRGB (Service page) to clear the extra zones; Count LEDs still sets a size."))
             mode = real[dname].get("mode", "unknown")
             if mode.lower() not in ("direct", "unknown"):
                 checks.append(Check(

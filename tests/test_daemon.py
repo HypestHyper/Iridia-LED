@@ -1407,7 +1407,17 @@ def test_a_device_listing_many_unsized_headers_gets_no_guesses(d):
     d._autoadd_devices()
     zones = d.config.get(("devices", "Hub", "zones"))
     assert d.openrgb.resized == []
-    assert all(not zc["enabled"] and zc["unsized"] for zc in zones.values())
+    assert all(not zc["enabled"] and zc["unsized"] and zc["hidden"] for zc in zones.values())
+
+
+def test_a_batch_of_new_zones_on_a_known_device_comes_in_hidden(d):
+    names = ["ARGB 1"] + [f"Addressable RGB Header {i}" for i in range(3, 52)]
+    d.openrgb.real = {"Board": names}
+    d.config.set(("devices", "Board"), {"enabled": True, "zones": {"ARGB 1": {"enabled": True, "led_count": 30}}})
+    d._autoadd_devices()
+    zones = d.config.get(("devices", "Board", "zones"))
+    assert all(zones[n]["hidden"] and not zones[n]["enabled"] for n in names[1:])
+    assert not zones["ARGB 1"].get("hidden")
 
 
 def test_headers_guessed_by_mistake_are_hidden_again(d):
@@ -1429,3 +1439,68 @@ def test_headers_guessed_by_mistake_are_hidden_again(d):
     assert not a2["enabled"] and a2["hidden"]
     f1 = d.config.get(("devices", "Fresh", "zones", "ARGB 1"))      # a real fresh-install guess stays
     assert f1["enabled"] and f1["size_guessed"]
+
+
+class _GrowingOpenRGB:
+    """A controller whose driver adds a zone every time one of its zones is resized (the OpenRGB bug
+    that filled a board with 'Addressable RGB Header 3..51')."""
+
+    @staticmethod
+    def install(d, names):
+        d.openrgb.resizable = True
+        d.openrgb.real = {"Board": list(names)}
+        plain = type(d.openrgb).resize_zone
+
+        def resize(device, zone, size):
+            err = plain(d.openrgb, device, zone, size)
+            if not err:
+                zs = d.openrgb.real[device]
+                d.openrgb.real = {**d.openrgb.real, device: [*zs, f"Addressable RGB Header {len(zs) + 1}"]}
+            return err
+        d.openrgb.resize_zone = resize
+
+
+def test_a_controller_that_grows_zones_on_resize_is_left_alone(d):
+    _GrowingOpenRGB.install(d, ["Addressable RGB Header 1", "Addressable RGB Header 2"])
+    d._autoadd_devices()                         # new device: both headers guessed, two zones appear
+    assert len(d.openrgb.resized) == 2
+    for _ in range(5):
+        d._autoadd_devices()
+    assert len(d.openrgb.resized) == 2           # no loop: the new zones aren't resized
+    dev = d.config.get(("devices", "Board"))
+    assert dev["no_auto_resize"]
+    extra = [dev["zones"][f"Addressable RGB Header {i}"] for i in (3, 4)]
+    assert all(zc["hidden"] and zc["phantom"] and not zc["enabled"] for zc in extra)
+    # OpenRGB restarts: the extra zones are gone, and so are their entries
+    d.openrgb.real = {"Board": ["Addressable RGB Header 1", "Addressable RGB Header 2"]}
+    d._autoadd_devices()
+    assert set(d.config.get(("devices", "Board", "zones"))) == {"Addressable RGB Header 1", "Addressable RGB Header 2"}
+    # and a header it forgot the size of isn't resized again by itself
+    d.openrgb.sizes = {}
+    d._resized.clear()
+    d._autoadd_devices()
+    assert len(d.openrgb.resized) == 2
+
+
+def test_reset_strips_keeps_a_growing_controller_left_alone(d):
+    d.openrgb.resizable = True
+    d.openrgb.real = {"Board": ["H 1", "H 2"]}
+    d.openrgb.sizes = {("Board", "H 1"): 30, ("Board", "H 2"): 60}
+    d.config.set("devices", {"Board": {"enabled": True, "no_auto_resize": True, "zones": {
+        "H 1": {"enabled": True, "led_count": 30}, "H 2": {"phantom": True, "hidden": True, "enabled": False}}}})
+    assert d._cmd_reset_strips({})["ok"]
+    dev = d.config.get(("devices", "Board"))
+    assert dev["no_auto_resize"] and dev["zones"]["H 2"]["hidden"] and not dev["zones"]["H 2"]["enabled"]
+    assert d.openrgb.resized == []
+
+
+def test_diagnostics_explain_a_controller_left_alone():
+    from iridia.diagnostics import run_checks
+    st = {"openrgb_connected": True,
+          "devices": [{"name": "Board", "mode": "Direct", "zones": [{"name": "H 1", "led_count": 30}]}],
+          "device_configs": {"Board": {"enabled": True, "no_auto_resize": True, "zones": {
+              "H 1": {"enabled": True, "led_count": 30},
+              "H 3": {"phantom": True, "hidden": True, "enabled": False}}}}}
+    checks = {c.label: c for c in run_checks(st, True)}
+    assert checks["Zones of 'Board'"].ok                      # the extra zone being gone isn't a problem
+    assert "1 extra zone" in checks["Resizing 'Board'"].detail

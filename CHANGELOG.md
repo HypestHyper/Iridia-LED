@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.7 — 2026-12-12
 
 - **Fixed: dozens of fake "Addressable RGB Header" zones.** On some boards, resizing a header makes
   OpenRGB list one more, empty zone. Iridia sized that one too, which added another, and so on. Now:

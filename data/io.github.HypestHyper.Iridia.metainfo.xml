@@ -47,6 +47,14 @@
     <display_length compare="ge">360</display_length>
   </requires>
   <releases>
+    <release version="1.4.7" date="2026-12-12">
+      <description>
+        <ul>
+          <li>Fixed dozens of fake ARGB header zones on some boards</li>
+          <li>Headers that appear later are added switched off</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.4.6" date="2026-11-27">
       <description>
         <ul>

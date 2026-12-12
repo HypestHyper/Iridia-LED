@@ -2,7 +2,7 @@
 
 APP_ID = "io.github.HypestHyper.Iridia"
 APP_NAME = "Iridia"
-VERSION = "1.4.6"
+VERSION = "1.4.7"
 __version__ = VERSION
 
 

@@ -19,7 +19,9 @@ esac
 say "a virtual display for the window check"
 case "$PKG" in
     *.deb) apt-get install -y -qq --no-install-recommends xvfb xauth >/dev/null ;;
-    *.rpm) dnf install -y -q xorg-x11-server-Xvfb xauth which >/dev/null; command -v xvfb-run >/dev/null || dnf install -y -q /usr/bin/xvfb-run >/dev/null ;;
+    # GTK opens libGLESv2 at start; a desktop always has it, a bare container doesn't (Fedora's
+    # image stopped bringing it in late 2026), and llvmpipe from the DRI drivers draws without a GPU
+    *.rpm) dnf install -y -q xorg-x11-server-Xvfb xauth which 'libGLESv2.so.2()(64bit)' mesa-dri-drivers >/dev/null; command -v xvfb-run >/dev/null || dnf install -y -q /usr/bin/xvfb-run >/dev/null ;;
     *) pacman -S --noconfirm --needed xorg-server-xvfb xorg-xauth >/dev/null ;;
 esac
 

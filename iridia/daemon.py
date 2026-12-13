@@ -1388,11 +1388,6 @@ class Daemon:
             empty = [z for z in dev["zones"] if not z["led_count"] and z.get("leds_max", 0) > z.get("leds_min", 0)]
             return len(empty) <= self.MAX_GUESSED_ZONES
 
-        def one_piece(dev) -> bool:
-            """Many one-LED zones: a mouse or keyboard whose driver lists a zone per feature or key
-            (OpenRGB does for some Logitech mice). It's one light, not dozens of strips."""
-            return len(dev["zones"]) > self.MAX_GUESSED_ZONES and all(z["led_count"] == 1 for z in dev["zones"])
-
         def like_siblings(zc, siblings):
             """A zone appearing on a device you set up follows the device: hidden or left alone
             when all its other zones are."""
@@ -1406,14 +1401,11 @@ class Daemon:
         # (and that we switched off for that reason) is switched on once it has one.
         # A header Iridia sized that OpenRGB forgot again (it restarted) gets its size back.
         added_zones, sized = {}, {}         # what this pass changes, merged into the config at the end
-        dropped, flagged, merged = {}, set(), {}
+        dropped, flagged = {}, set()
         for dev in found:
             cfg = devices.get(dev["name"])
             zcfgs = cfg.get("zones") if isinstance(cfg, dict) else None
             if not isinstance(zcfgs, dict) or not zcfgs:
-                continue
-            if one_piece(dev):
-                merged[dev["name"]] = max(1, dev.get("led_count") or 1)     # set up as dozens of zones before
                 continue
             if not any(z["name"] in zcfgs for z in dev["zones"]):
                 continue                    # nothing matches: _reconcile_zones adopts the real zones
@@ -1460,11 +1452,11 @@ class Daemon:
         for (d, _z), zc in added_zones.items():
             if per_dev[d] > self.MAX_GUESSED_ZONES or d in flagged or d in self._no_resize:
                 zc.update(hidden=True, phantom=True)
-        if not new and not added_zones and not sized and not dropped and not flagged and not merged:
+        if not new and not added_zones and not sized and not dropped and not flagged:
             return
         added_devs = {}
         for dev in new:
-            if dev["zones"] and not one_piece(dev):
+            if dev["zones"]:
                 # Zones OpenRGB reports with 0 LEDs (an ARGB header nobody has sized yet) are
                 # added switched off, so they show up and can be sized from the window.
                 ok = guessable(dev)
@@ -1483,7 +1475,7 @@ class Daemon:
                 self.logger.info(f"Found network light '{dev['name']}' ({dev['net']['ip']}); added to config")
                 continue
             else:
-                # Whole-device control (mice, some GPUs and RAM report no zones, or one per key/feature).
+                # Whole-device control (mice, some GPUs and RAM report no zones).
                 added_devs[dev["name"]] = dict(fresh(max(1, dev.get("led_count") or 1)))
                 self.logger.info(f"Found new device '{dev['name']}' (no zones, controlled as a whole); "
                                  "added to config")
@@ -1503,14 +1495,6 @@ class Daemon:
                     zc.update(led_count=n, enabled=True)
             for d, dc in added_devs.items():
                 cur.setdefault(d, dc)
-            for d, n in merged.items():
-                dc = cur.get(d)
-                zones = dc.get("zones") if isinstance(dc, dict) else None
-                if isinstance(zones, dict) and zones:
-                    first = next((zc for zc in zones.values() if isinstance(zc, dict)), {})
-                    dc.pop("zones")
-                    dc.update({k: v for k, v in first.items() if k not in ("hidden", "phantom", "unsized")}, led_count=n)
-                    self.logger.info(f"'{d}' lists {len(zones)} one-LED zones; now controlled as a whole")
             for d in flagged:
                 if isinstance(cur.get(d), dict):
                     cur[d]["no_auto_resize"] = True

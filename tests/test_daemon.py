@@ -36,8 +36,7 @@ class FakeOpenRGB:
     def list_devices(self):
         hi = 1024 if self.resizable else 0
         return [{"name": d, "zones": [{"name": z, "led_count": self.sizes.get((d, z), 0), "leds_min": 0,
-                                       "leds_max": hi} for z in zs],
-                 "led_count": sum(self.sizes.get((d, z), 0) for z in zs)} for d, zs in self.real.items()]
+                                       "leds_max": hi} for z in zs]} for d, zs in self.real.items()]
 
     def resize_zone(self, device, zone, size):
         if not self.resizable:
@@ -1419,29 +1418,6 @@ def test_a_batch_of_new_zones_on_a_known_device_comes_in_hidden(d):
     zones = d.config.get(("devices", "Board", "zones"))
     assert all(zones[n]["hidden"] and not zones[n]["enabled"] for n in names[1:])
     assert not zones["ARGB 1"].get("hidden")
-
-
-def _mouse(d, n=12):
-    names = [f"Zone 0x{i:04X}" for i in range(n)]
-    d.openrgb.real = {"Mouse": names}
-    d.openrgb.sizes = {("Mouse", z): 1 for z in names}
-    return names
-
-
-def test_a_new_device_listing_many_one_led_zones_is_one_device(d):
-    _mouse(d)
-    d._autoadd_devices()
-    cfg = d.config.get(("devices", "Mouse"))
-    assert "zones" not in cfg and cfg["enabled"] and cfg["led_count"] == 12
-
-
-def test_a_known_device_set_up_as_many_one_led_zones_becomes_one_device(d):
-    names = _mouse(d)
-    d.config.set(("devices", "Mouse"), {"enabled": True, "zones": {
-        n: {"enabled": True, "led_count": 1, "pattern_colors": ["ff7d00"]} for n in names}})
-    d._autoadd_devices()
-    cfg = d.config.get(("devices", "Mouse"))
-    assert "zones" not in cfg and cfg["led_count"] == 12 and cfg["pattern_colors"] == ["ff7d00"]
 
 
 def test_headers_guessed_by_mistake_are_hidden_again(d):

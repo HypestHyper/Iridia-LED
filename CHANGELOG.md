@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.8 — 2026-12-13
+
+- **New: a calibration model that matches a screen.** Add `"balance_gamma": 2.2` to a calibration
+  profile (`~/.config/iridia/calibration/<name>.json`) and Iridia stops using the hue anchors: it works
+  out each colour the way a screen shows it, then weights the three channels by the profile's calibrated
+  grey. One measured white fits the whole colour wheel, pastels included, where the anchors and
+  `sat_exponent` need many hand-fitted values. Off unless you add the key; profiles without it behave
+  exactly as before. (The editor's anchors and sliders don't apply to a profile that uses it.)
+
 ## 1.4.7 — 2026-12-12
 
 - **Fixed: dozens of fake "Addressable RGB Header" zones.** On some boards, resizing a header makes

@@ -15,6 +15,10 @@ after the profile (WS2812B.json is the one that ships). A profile holds:
   grey_sharpness  how close to zero saturation the grey takes over
   min_out_sat     saturation floor on the output: a color is never sent whiter than this
                   (capped by the input's own saturation, so greys stay grey)
+  balance_gamma   optional, off by default (2.2 for a screen): skip the anchors and work the way a
+                  screen does: the colour's light (channel^gamma), scaled by the calibrated grey's
+                  channel strengths, at full peak. One measured grey fits the whole wheel, pastels
+                  included. The other numbers (sat_exponent...) are then unused
 
 Edit anchors in the app (Settings, Color calibration) or by hand.
 """
@@ -122,6 +126,9 @@ def normalize(data) -> tuple[dict | None, str | None]:
         "anchors": anchors,
         "grey": grey,
     }
+    bg = data.get("balance_gamma")
+    if isinstance(bg, (int, float)) and not isinstance(bg, bool) and bg > 0:
+        out["balance_gamma"] = min(4.0, max(0.5, float(bg)))
     for key, lo, hi in (("sat_exponent", 0.1, 3.0), ("blue_nudge", 0.0, 1.0), ("grey_sharpness", 1.0, 30.0),
                          ("min_out_sat", 0.0, 1.0)):
         try:
@@ -152,6 +159,7 @@ class Profile:
         self.data = clean
         self.name = clean["name"]
         self._grey = _rgb(clean["grey"])
+        self._balance = clean.get("balance_gamma", 0.0)
         self._lut = self._build_lut(clean["anchors"])
         self._cache: dict[tuple, str] = {}
 
@@ -170,6 +178,10 @@ class Profile:
     def picker_to_led(self, hue_deg: float, sat: float, val: float) -> str:
         """hue 0..360, saturation 0..1, value 0..1 -> hex to send to the strip."""
         d = self.data
+        if self._balance:
+            light = [c ** self._balance * w for c, w in zip(colorsys.hsv_to_rgb(hue_deg % 360 / 360, sat, 1.0), self._grey)]
+            peak = max(light)
+            return "".join(f"{max(0, min(255, round(c / peak * 255 * val))):02x}" for c in light) if peak > 0 and val > 0 else "000000"
         base = self._lut[int(hue_deg) % 360]
         peak_base = max(base)
         s_eff = sat ** d["sat_exponent"]

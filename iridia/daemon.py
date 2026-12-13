@@ -356,6 +356,7 @@ class Daemon:
 
         self._migrate_patterns()
         self._migrate_guessed_zones()
+        self._migrate_swarms()
         self.logger.info(f"Started by: {self.started_by}")
         threading.Thread(target=self._migrate_openrgb_unit, daemon=True, name="openrgb-migrate").start()
         self.ipc.start()
@@ -1388,6 +1389,9 @@ class Daemon:
             empty = [z for z in dev["zones"] if not z["led_count"] and z.get("leds_max", 0) > z.get("leds_min", 0)]
             return len(empty) <= self.MAX_GUESSED_ZONES
 
+        def swarm(dev) -> bool:
+            return len(dev["zones"]) > self.MAX_GUESSED_ZONES and all(z["led_count"] == 1 for z in dev["zones"])
+
         def like_siblings(zc, siblings):
             """A zone appearing on a device you set up follows the device: hidden or left alone
             when all its other zones are."""
@@ -1456,7 +1460,13 @@ class Daemon:
             return
         added_devs = {}
         for dev in new:
-            if dev["zones"]:
+            if dev["zones"] and swarm(dev):
+                # a zone per feature or key (a Logitech mouse under OpenRGB 1.1): not a light, added off and hidden
+                zones = {z["name"]: dict(fresh(1), hidden=True) for z in dev["zones"]}
+                added_devs[dev["name"]] = {"enabled": False, "zones": zones, "swarm_checked": True}
+                self.logger.info(f"Found new device '{dev['name']}' with {len(zones)} one-LED zones; "
+                                 "added switched off (it is probably not a light)")
+            elif dev["zones"]:
                 # Zones OpenRGB reports with 0 LEDs (an ARGB header nobody has sized yet) are
                 # added switched off, so they show up and can be sized from the window.
                 ok = guessable(dev)
@@ -1520,7 +1530,7 @@ class Daemon:
         self._reconcile_zones()
         now = time.time()
         configured = [name for name, cfg in self.config.devices_view.items()
-                      if cfg.get("enabled", True) and not cfg.get("net")]    # network lights aren't OpenRGB's
+                      if cfg.get("enabled", True) and not cfg.get("net") and not cfg.get("ignored")]    # network lights aren't OpenRGB's
         for name in configured:
             if name in self.openrgb.devices:
                 self._device_missing_since.pop(name, None)
@@ -3277,6 +3287,8 @@ class Daemon:
             return self._cmd_status()
         if cmd == "set_device":
             return self._cmd_set_device(req)
+        if cmd == "set_device_ignored":
+            return self._cmd_set_device_ignored(req)
         if cmd == "set_pattern":
             return self._cmd_set_pattern(req)
         if cmd == "set_mode":
@@ -3843,6 +3855,29 @@ class Daemon:
             self._needs_update = True
         return {"ok": True}
 
+    @_config_locked
+    def _cmd_set_device_ignored(self, req: dict[str, Any]) -> dict[str, Any]:
+        """Ignore a whole device: nothing is sent to it, it's hidden, and it isn't reported missing."""
+        name, on = req.get("device"), bool(req.get("ignored"))
+        devices = self.config.get("devices", {})
+        dev = devices.get(name)
+        if not isinstance(dev, dict):
+            return {"ok": False, "error": f"device '{name}' not found"}
+        for target in [z for z in (dev.get("zones") or {}).values() if isinstance(z, dict)] + [dev]:
+            for flag in ("hands_off", "hidden", "ignored"):
+                if flag == "ignored" and target is not dev:
+                    continue
+                if on:
+                    target[flag] = True
+                else:
+                    target.pop(flag, None)
+        self.config.set("devices", devices)
+        self._device_missing_since.pop(name, None)
+        self._last_sent = {}
+        self._needs_update = True
+        self._wake.set()
+        return {"ok": True}
+
     def _cmd_set_pattern(self, req: dict[str, Any]) -> dict[str, Any]:
         name = req.get("device")
         pattern = req.get("pattern")
@@ -4032,7 +4067,6 @@ class Daemon:
         self._needs_update = True
         return {"ok": True}
 
-    @_config_locked
     def _migrate_guessed_zones(self):
         """1.4.5 and 1.4.6 gave every new unsized header 60 LEDs, also zones that appeared later on a
         device you had set up, and with no limit: a controller listing dozens of channels got dozens of
@@ -4067,6 +4101,38 @@ class Daemon:
         if changed:
             self.logger.info(f"Hid headers that were given a guessed size by mistake: {', '.join(changed)}")
 
+    @staticmethod
+    def _swarm_cfg(dev) -> bool:
+        """A config entry made of many one-LED zones nobody set up: not strips, but a device that lists
+        a zone per feature or key (OpenRGB 1.1 does it for Logitech mice, which have no lights)."""
+        zones = dev.get("zones") if isinstance(dev, dict) else None
+        return (isinstance(zones, dict) and len(zones) > Daemon.MAX_GUESSED_ZONES
+                and all(isinstance(zc, dict) and zc.get("led_count") == 1
+                        and not any(zc.get(k) for k in ("display_name", "animation", "sections", "led_overrides"))
+                        for zc in zones.values()))
+
+    def _migrate_swarms(self):
+        """A device that came in as dozens of one-LED zones is switched off and its zones hidden, once:
+        the Devices tab can switch it back on, and it no longer shows as 'can't see'."""
+        with self.config.lock:
+            devices = self.config.get("devices", {})
+            if not isinstance(devices, dict):
+                return
+            changed = []
+            for name, dev in devices.items():
+                if not isinstance(dev, dict) or "swarm_checked" in dev:
+                    continue
+                if self._swarm_cfg(dev):
+                    dev["enabled"] = False
+                    for zc in dev["zones"].values():
+                        zc["hidden"] = True
+                    changed.append(f"{name} ({len(dev['zones'])})")
+                dev["swarm_checked"] = True
+            self.config.set("devices", devices)
+        if changed:
+            self.logger.info(f"Switched off devices that list many one-LED zones (not strips): {', '.join(changed)}")
+
+    @_config_locked
     def _migrate_patterns(self):
         """Animated patterns were removed; zones that used one become solid."""
         devices = self.config.get("devices", {})

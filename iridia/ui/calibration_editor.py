@@ -23,6 +23,7 @@ class ProfileEditor(dialogs.Dialog):
         self.data = data
         self.anchors = [list(a) for a in data["anchors"] if a[0] != 360]
         self.grey = data["grey"]
+        self.balance = data.get("balance_gamma", 0.0)
         self.params = {k: data[k] for k in ("sat_exponent", "blue_nudge", "grey_sharpness", "min_out_sat")}
         self._save_job = None
         self._sender = None
@@ -50,7 +51,11 @@ class ProfileEditor(dialogs.Dialog):
 
     # -------------------------------------------------------------- data
     def _data_now(self):
-        return dict(self.data, anchors=[list(a) for a in sorted(self.anchors)], grey=self.grey, **self.params)
+        out = dict(self.data, anchors=[list(a) for a in sorted(self.anchors)], grey=self.grey, **self.params)
+        out.pop("balance_gamma", None)
+        if self.balance:
+            out["balance_gamma"] = self.balance
+        return out
 
     def _changed(self, rebuild=True):
         clean, _u = normalize(self._data_now())
@@ -75,6 +80,7 @@ class ProfileEditor(dialogs.Dialog):
         data, _u = normalize(DEFAULT_PROFILE)
         self.anchors = [list(a) for a in data["anchors"] if a[0] != 360]
         self.grey = data["grey"]
+        self.balance = 0.0
         self.params = {k: data[k] for k in self.params}
         self._changed()
 
@@ -92,17 +98,20 @@ class ProfileEditor(dialogs.Dialog):
             n = c.get_next_sibling()
             self._content.remove(c)
             c = n
+        self._build_balance()
         tbl = card(inner=True)
         grid = Gtk.Grid(column_spacing=10, row_spacing=6)
-        for col, t in enumerate((_("Hue"), _("Name"), _("Meant"), _("Sent"), _("Hex to send"), "", "")):
-            grid.attach(label(t, ("tiny", "faint")), col, 0, 1, 1)
-        rows = sorted(self.anchors)
-        for i, (hue, hx) in enumerate(rows, start=1):
-            self._anchor_row(grid, i, hue, hx)
-        r = len(rows) + 1
-        grid.attach(label("360", ("body", "faint")), 0, r, 1, 1)
-        grid.attach(label(_("Wraps back to 0"), ("small", "faint")), 1, r, 4, 1)
-        g = r + 1
+        g = 0
+        if not self.balance:                # the model works from the grey alone: no hue rows
+            for col, t in enumerate((_("Hue"), _("Name"), _("Meant"), _("Sent"), _("Hex to send"), "", "")):
+                grid.attach(label(t, ("tiny", "faint")), col, 0, 1, 1)
+            rows = sorted(self.anchors)
+            for i, (hue, hx) in enumerate(rows, start=1):
+                self._anchor_row(grid, i, hue, hx)
+            r = len(rows) + 1
+            grid.attach(label("360", ("body", "faint")), 0, r, 1, 1)
+            grid.attach(label(_("Wraps back to 0"), ("small", "faint")), 1, r, 4, 1)
+            g = r + 1
         grid.attach(label(_("Grey"), ("body",)), 0, g, 1, 1)
         grid.attach(label(_("No color at all"), ("small", "dim")), 1, g, 1, 1)
         grid.attach(Swatch("808080", 28), 2, g, 1, 1)
@@ -115,10 +124,45 @@ class ProfileEditor(dialogs.Dialog):
         grid.attach(e, 4, g, 1, 1)
         grid.attach(button(_("Tune"), style="tonal small", cb=self._tune_grey), 5, g, 1, 1)
         tbl.append(grid)
-        tbl.append(button(_("Add a row"), "add", "text small", self._add_anchor))
+        if not self.balance:
+            tbl.append(button(_("Add a row"), "add", "text small", self._add_anchor))
         self._content.append(tbl)
         self._build_test()
-        self._build_advanced()
+        if not self.balance:
+            self._build_advanced()
+
+    def _build_balance(self):
+        c = card(inner=True)
+        row, _sw = switch_row_local(_("Match a screen"), self._set_balance)
+        _sw.set_value(bool(self.balance))
+        c.append(row)
+        c.append(label(_("Works out each color the way a screen shows it, from one measured white (the Grey row) "
+                         "instead of a hex for every hue. Set Grey to what the strip sends for white. The hue rows "
+                         "and the settings below are not used while this is on."), ("tiny", "faint"), wrap=True))
+        if self.balance:
+            g = hbox(10)
+            lab = label(_("Gamma"), ("small", "dim"))
+            lab.set_width_chars(16)
+            g.append(lab)
+            sc = no_scroll(Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 1.0, 3.0, 0.1))
+            sc.set_value(self.balance)
+            sc.set_digits(1)
+            sc.set_draw_value(True)
+            sc.set_hexpand(True)
+            sc.connect("value-changed", lambda s: self._set_gamma(s.get_value()))
+            g.append(sc)
+            c.append(g)
+            c.append(label(_("2.2 matches a normal screen."), ("tiny", "faint")))
+        self._content.append(c)
+
+    def _set_balance(self, on):
+        self.balance = 2.2 if on else 0.0
+        self._changed()
+
+    def _set_gamma(self, value):
+        if abs(self.balance - value) > 1e-9:
+            self.balance = round(float(value), 1)
+            self._changed(rebuild=False)
 
     def _anchor_row(self, grid, i, hue, hx):
         if hue == 0:

@@ -1420,6 +1420,40 @@ def test_a_batch_of_new_zones_on_a_known_device_comes_in_hidden(d):
     assert not zones["ARGB 1"].get("hidden")
 
 
+def _swarm_zones(n=12, **extra):
+    return {f"Zone 0x{i:04X}": dict({"enabled": True, "led_count": 1}, **extra) for i in range(n)}
+
+
+def test_a_new_device_listing_many_one_led_zones_is_added_off_and_hidden(d):
+    names = list(_swarm_zones())
+    d.openrgb.real = {"Mouse": names}
+    d.openrgb.sizes = {("Mouse", z): 1 for z in names}
+    d._autoadd_devices()
+    cfg = d.config.get(("devices", "Mouse"))
+    assert cfg["enabled"] is False and len(cfg["zones"]) == 12 and cfg["swarm_checked"]
+    assert all(zc["hidden"] for zc in cfg["zones"].values())
+
+
+def test_a_device_already_set_up_as_many_one_led_zones_is_switched_off_once(d):
+    d.config.set("devices", {"Mouse": {"enabled": True, "zones": _swarm_zones()},
+                             "Strips": {"enabled": True, "zones": _swarm_zones(3, led_count=30)}})
+    d._migrate_swarms()
+    mouse = d.config.get(("devices", "Mouse"))
+    assert mouse["enabled"] is False and all(zc["hidden"] for zc in mouse["zones"].values())
+    assert d.config.get(("devices", "Strips"))["enabled"] is True
+    d.config.set(("devices", "Mouse", "enabled"), True)         # switched back on from the Devices tab
+    d._migrate_swarms()
+    assert d.config.get(("devices", "Mouse"))["enabled"] is True
+
+
+def test_one_led_zones_you_set_up_are_left_alone(d):
+    zones = _swarm_zones()
+    zones["Zone 0x0000"]["display_name"] = "Desk LED"
+    d.config.set("devices", {"Leds": {"enabled": True, "zones": zones}})
+    d._migrate_swarms()
+    assert d.config.get(("devices", "Leds"))["enabled"] is True
+
+
 def test_headers_guessed_by_mistake_are_hidden_again(d):
     many = {f"Addressable RGB Header {i}": {"enabled": True, "led_count": 60, "hw_size": 60, "size_guessed": True}
             for i in range(3, 52)}
@@ -1504,3 +1538,20 @@ def test_diagnostics_explain_a_controller_left_alone():
     checks = {c.label: c for c in run_checks(st, True)}
     assert checks["Zones of 'Board'"].ok                      # the extra zone being gone isn't a problem
     assert "1 extra zone" in checks["Resizing 'Board'"].detail
+
+
+def test_ignoring_a_device_leaves_it_alone_and_not_missing(d):
+    d.config.set("devices", {"Board": {"enabled": True, "zones": {"A": {"enabled": True, "led_count": 5}}},
+                             "Bulb": {"enabled": True, "led_count": 1}})
+    assert d._cmd_set_device_ignored({"device": "Board", "ignored": True})["ok"]
+    assert d._cmd_set_device_ignored({"device": "Bulb", "ignored": True})["ok"]
+    for cfg in (d.config.get(("devices", "Board")), d.config.get(("devices", "Board", "zones", "A")),
+                d.config.get(("devices", "Bulb"))):
+        assert cfg["hands_off"] and cfg["hidden"]
+    assert d.config.get(("devices", "Board"))["ignored"]
+    d._check_missing_devices()
+    assert not d._device_missing_since
+    d._cmd_set_device_ignored({"device": "Board", "ignored": False})
+    board = d.config.get(("devices", "Board"))
+    assert "ignored" not in board and "hands_off" not in board["zones"]["A"]
+    assert not d._cmd_set_device_ignored({"device": "Nope", "ignored": True})["ok"]

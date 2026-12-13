@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.9 — 2026-12-14
+
+- **New: ignore a whole device.** A strip's ⋮ menu has *Ignore this device*: Iridia sends it nothing,
+  it isn't reported missing, and it waits under *Ignored devices* at the bottom of the Devices tab,
+  with *Use again*.
+- **New: fold a device's strips away** with the arrow on its heading, in the list and under *Hidden*.
+- **The chip at the top** always says whether OpenRGB is connected.
+- **Fixed: a mouse showing as dozens of zones.** A device listing more than 8 one-LED zones (OpenRGB 1.1
+  does this for a Logitech MX Master 3S, which has no lights) is added switched off with its zones
+  hidden; existing ones are switched off once at start. Switch it back on from the Devices tab.
+- **New: *Match a screen* in the calibration editor** (the `balance_gamma` model from 1.4.8).
+- **New: *Forget picks for all wallpapers*** next to the one for this wallpaper.
+
 ## 1.4.8 — 2026-12-13
 
 - **New: a calibration model that matches a screen.** Add `"balance_gamma": 2.2` to a calibration

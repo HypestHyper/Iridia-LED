@@ -18,7 +18,7 @@ from iridia import assets, diagnostics, i18n, theme  # noqa: E402
 from iridia.calibration import DEFAULT_NAME, valid_name  # noqa: E402
 from iridia.client import Client  # noqa: E402
 from iridia.config import Config  # noqa: E402
-from iridia.ui import dialogs, fonts, widgets  # noqa: E402
+from iridia.ui import dialogs, fonts, serial, widgets  # noqa: E402
 from iridia.ui import effects as fx  # noqa: E402
 from iridia.ui.calibration_editor import ProfileEditor  # noqa: E402
 from iridia.ui.colorpicker import pick_color as _pick_color  # noqa: E402
@@ -158,6 +158,7 @@ class IridiaWindow(Gtk.ApplicationWindow):
         self._pause_n = 0
         self._poll_count = 0
         self._zone_cards = {}
+        self._dev_folded = set()        # devices whose strips are folded away (Devices tab)
         self._hw_sizes = {}             # (device, zone) -> LED count OpenRGB reports
         self._global_card = None
         self._last_device_keys = None
@@ -670,6 +671,7 @@ class IridiaWindow(Gtk.ApplicationWindow):
         btns.append(button(_("Pick a colour…"), "colorize", "tonal small", self._pick_custom_color))
         btns.append(button(_("Forget picks for this wallpaper"), "history", "text small",
                            lambda: self._set_color_choice(clear=True)))
+        btns.append(button(_("Forget picks for all wallpapers"), "delete", "text small", self._forget_all_picks))
         box.append(btns)
         self._corr_exp = Gtk.Expander(label=_("Colour correction preview"))
         self._corr_exp.add_css_class("plain-expander")
@@ -849,7 +851,37 @@ class IridiaWindow(Gtk.ApplicationWindow):
             zones = dc.get("zones", {})
             keys += ([(d, z, bool((zc or {}).get("hidden"))) for z, zc in zones.items()] if zones
                      else [(d, "", bool(dc.get("hidden")))])
+            keys.append((d, "\0ignored", bool(dc.get("ignored"))))
         return tuple(keys)
+
+    def _ignore_device(self, device, ignored):
+        serial.send(lambda: self.client.set_device_ignored(device, ignored))
+        if ignored:
+            self.toast(_("{device} is ignored: Iridia sends it nothing. It waits under Ignored devices.")
+                       .format(device=device), _("Undo"), lambda: self._ignore_device(device, False))
+
+    def _device_head(self, d, sub, seg, key):
+        """A device's heading, with an arrow that folds its strips away."""
+        head = section(d, sub, 14)
+        head.get_first_child().remove_css_class("title")
+        head.get_first_child().add_css_class("heading")
+        head.set_hexpand(True)
+        shut = key in self._dev_folded
+        seg.set_visible(not shut)
+        btn = Gtk.Button()
+        btn.add_css_class("flat-menu")
+        btn.set_valign(Gtk.Align.END)
+        ic = icon("chevron_right" if shut else "expand_more")
+        btn.set_child(ic)
+        btn.set_tooltip_text(_("Show or fold this device's strips"))
+
+        def toggle(_b):
+            fold = seg.get_visible()
+            seg.set_visible(not fold)
+            (self._dev_folded.add if fold else self._dev_folded.discard)(key)
+            ic.set_label(fonts.codepoint("chevron_right" if fold else "expand_more"))
+        btn.connect("clicked", toggle)
+        return hbox(4, head, btn)
 
     def _rebuild_devices(self, devices, extracted, custom):
         expanded = {k: c.expanded for k, c in self._zone_cards.items()}
@@ -889,8 +921,17 @@ class IridiaWindow(Gtk.ApplicationWindow):
         self._global_card.add_css_class("seg-last")
         self._dev_box.append(self._global_card)
         hidden_box = vbox(10)
-        n_hidden = 0
+        ignored_box = vbox(6)
+        n_hidden = n_ignored = 0
         for d, dc in devices.items():
+            if dc.get("ignored"):
+                n_ignored += 1
+                nm = label(d, ("body",))
+                nm.set_hexpand(True)
+                ignored_box.append(hbox(8, nm,
+                                        button(_("Use again"), "visibility", "tonal small",
+                                               lambda d=d: self._ignore_device(d, False))))
+                continue
             sub = None if dc.get("enabled", True) else _("Disabled")
             if dc.get("net"):
                 brand = {"wiz": "WiZ", "govee": "Govee"}.get(dc["net"], dc["net"])
@@ -904,15 +945,11 @@ class IridiaWindow(Gtk.ApplicationWindow):
                 if not group:
                     continue
                 # a device of several strips gets a heading; a one-light device is just its row
+                seg = vbox(2)       # a device's strips are one group: rows 2px apart, the group's ends rounded
                 if zones:
-                    head = section(d, sub, 14)
-                    head.get_first_child().remove_css_class("title")
-                    head.get_first_child().add_css_class("heading")
-                    box.append(head)
+                    box.append(self._device_head(d, sub, seg, f"{d}|{'h' if box is hidden_box else 's'}"))
                 else:
                     box.append(Gtk.Box(height_request=4))
-                # a device's strips are one group: rows 2px apart, the group's ends rounded
-                seg = vbox(2)
                 box.append(seg)
                 for pos, (z, zc) in enumerate(group):
                     key = f"{d}|{z}"
@@ -938,6 +975,16 @@ class IridiaWindow(Gtk.ApplicationWindow):
                          wrap=True)
             exp.set_child(vbox(10, hint, hidden_box))
             self._dev_box.append(exp)
+        if n_ignored:
+            ign = Gtk.Expander(label=ngettext("Ignored device ({n})", "Ignored devices ({n})", n_ignored)
+                               .format(n=n_ignored), expanded=getattr(self, "_ignored_open", False))
+            ign.connect("notify::expanded", lambda e, _p: setattr(self, "_ignored_open", e.get_expanded()))
+            ign.set_margin_top(18)
+            hint = label(_("Devices Iridia leaves alone: nothing is sent to them, they are not reported missing "
+                           "and they stay out of lists elsewhere. Their settings are kept."), ("small", "dim"),
+                         wrap=True)
+            ign.set_child(vbox(10, hint, ignored_box))
+            self._dev_box.append(ign)
         self._dev_box.append(self._net_card.widget)
 
     def _apply_hw(self, hw):
@@ -2765,8 +2812,8 @@ class IridiaWindow(Gtk.ApplicationWindow):
         elif night.get("active"):
             self._chip.set(_('Night mode until {time}').format(time=night.get('end')), "warn")
         else:
-            self._chip.set("", "ok")
-        self._chip.set_visible(self._chip._kind != "ok")        # all's well: Home shows it, no chip needed
+            self._chip.set(_("OpenRGB connected"), "ok")
+        self._chip.set_visible(True)
         frozen = bool(st.get("frozen"))
         if frozen != self._frozen:
             self._frozen = frozen

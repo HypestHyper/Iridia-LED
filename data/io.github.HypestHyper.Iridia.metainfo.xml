@@ -47,6 +47,17 @@
     <display_length compare="ge">360</display_length>
   </requires>
   <releases>
+    <release version="1.4.9" date="2026-12-14">
+      <description>
+        <ul>
+          <li>Ignore a whole device, and fold a device's strips away on the Devices tab</li>
+          <li>The top chip always shows whether OpenRGB is connected</li>
+          <li>Devices that list dozens of one-LED zones (a Logitech mouse) are added switched off</li>
+          <li>Calibration editor: a "Match a screen" switch</li>
+          <li>A button to forget the colour picks of all wallpapers</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.4.8" date="2026-12-13">
       <description>
         <ul>

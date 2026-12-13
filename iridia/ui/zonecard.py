@@ -272,6 +272,8 @@ class ZoneCard(Gtk.Box):
             items.append(button(_("Show again") if hid else _("Hide this strip"),
                                 "visibility" if hid else "visibility_off", "text small menu-item",
                                 lambda: (pop.popdown(), self._strip_set(hidden=not self.cfg.get("hidden")))))
+            items.append(button(_("Ignore this device"), "block", "text small menu-item",
+                                lambda: (pop.popdown(), self.app._ignore_device(self.device_name, True))))
             items.append(button(_("Rename"), "edit", "text small menu-item", lambda: (pop.popdown(), self._rename())))
             pop.set_child(items)
             menu.set_popover(pop)

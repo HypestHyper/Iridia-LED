@@ -28,6 +28,9 @@ class Client:
     def set_device(self, name: str, enabled: bool) -> dict:
         return self._ipc.send({"cmd": "set_device", "device": name, "enabled": enabled})
 
+    def set_device_ignored(self, name: str, ignored: bool) -> dict:
+        return self._ipc.send({"cmd": "set_device_ignored", "device": name, "ignored": ignored})
+
     def set_pattern(self, name: str, pattern: str) -> dict:
         return self._ipc.send({"cmd": "set_pattern", "device": name, "pattern": pattern})
 

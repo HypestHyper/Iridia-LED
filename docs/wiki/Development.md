@@ -41,7 +41,7 @@ iridia/
   autostart.py       autostart lines per compositor
   theme.py           Material color scheme from a seed color
   gui.py             entry point of the window
-  i18n.py            gettext setup and the language list
+  i18n.py            gettext setup
   ui/                the GTK 4 window
     app.py             window, tabs, status polling, Status/Settings/Service
     zonecard.py        Devices tab cards
@@ -58,7 +58,7 @@ scripts/
   bench_animations.py  CPU cost of animations (6 x 80 LEDs at 30 fps)
   build_fonts.py     rebuilds the bundled font subsets
   build_locales.py   extracts strings and compiles the translations
-po/                  translation sources (iridia.pot and one .po per language)
+po/                  translation sources (iridia.pot and the Proper English en_GB.po)
 tests/               unit tests (pytest); tests/fakes/ has stand-in openrgb and systemctl
 install.sh, uninstall.sh
 docs/wiki/           this wiki
@@ -115,11 +115,9 @@ python scripts/build_locales.py --update   # refresh po/iridia.pot and merge new
 python scripts/build_locales.py            # check placeholders and compile the .mo files
 ```
 
-The strings in the code are American English; Proper English (`en_GB`, the default) only changes the spelling. Untranslated strings fall back to the American text. A placeholder like `{n}` may be left out of a
+The strings in the code are American English; Proper English (`en_GB`, the window's only translation) only changes the spelling. Untranslated strings fall back to the American text. A placeholder like `{n}` may be left out of a
 translation, but a translation can't add one that the English string doesn't have; the build script
-checks this. To add a language, copy `po/iridia.pot` to `po/<code>.po`, set its `Language:` header,
-and add the code and its name to `LANGUAGES` in `iridia/i18n.py`. Language names are shown in their
-own language and are not translated.
+checks this. The window has no language menu: `iridia/i18n.py` always loads `en_GB`.
 
 ## Tests and checks
 

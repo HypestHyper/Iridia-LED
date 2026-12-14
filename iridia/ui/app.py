@@ -14,7 +14,7 @@ gi.require_foreign("cairo")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from iridia.i18n import _, ngettext
-from iridia import assets, canvas, diagnostics, i18n, notifyflash, theme  # noqa: E402
+from iridia import assets, canvas, diagnostics, notifyflash, theme  # noqa: E402
 from iridia import layout as layout_mod  # noqa: E402
 from iridia import sections as zone_sections  # noqa: E402
 from iridia.layout import Layout  # noqa: E402
@@ -1163,16 +1163,6 @@ class IridiaWindow(Gtk.ApplicationWindow):
         c.append(row)
         c.append(label(_("Minimize, maximize and close at the top. Off: use your desktop's own keys or menu."),
                        ("small", "faint")))
-        r = hbox(10)
-        # Never translated, so this row can be found again from any language.
-        r.append(icon("language", classes=("dim",)))
-        r.append(label("Language", ("body", "dim")))
-        self._langs = list(i18n.available().items())
-        names = dict(self._langs)
-        cur_lang = self.prefs.get("language", "") or i18n.DEFAULT
-        r.append(Dropdown([n for _c, n in self._langs], names.get(cur_lang, names.get(i18n.DEFAULT, "")),
-                          self._set_language))
-        c.append(r)
         row, _u = switch_row(_("Reduce motion"), bool(self.prefs.get("reduce_motion", False)), self._set_reduce_motion)
         c.append(row)
         c.append(label(_("Turns off shape morphs, sliding panels and the color cross-fade."), ("small", "faint")))
@@ -2323,14 +2313,6 @@ class IridiaWindow(Gtk.ApplicationWindow):
         save_prefs(self.prefs)
         widgets.STYLE.set_font(font)
 
-    def _set_language(self, name):
-        code = next((c for c, n in self._langs if n == name), i18n.DEFAULT)
-        if code == (self.prefs.get("language", "") or i18n.DEFAULT):
-            return
-        self.prefs["language"] = code
-        save_prefs(self.prefs)
-        self.toast(_("The language changes when the window restarts."), _("Restart"), self._restart_window)
-
     def _restart_window(self):
         global RESTART
         RESTART = True
@@ -3002,7 +2984,7 @@ def main():
     app = IridiaApp()
     rc = app.run(sys.argv[:1])
     if RESTART:
-        # language changed: start a fresh window process (the strings are loaded at start)
+        # asked to restart: start a fresh window process
         os.execv(sys.executable, [sys.executable, "-m", "iridia.gui"])
     return rc
 

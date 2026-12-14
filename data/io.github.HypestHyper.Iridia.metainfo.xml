@@ -47,6 +47,18 @@
     <display_length compare="ge">360</display_length>
   </requires>
   <releases>
+    <release version="1.5.0" date="2026-12-15">
+      <description>
+        <ul>
+          <li>Canvas: play videos, GIFs and your screen over your room, with presets, patterns and colour palettes</li>
+          <li>Home shows a neon miniature of your room and a canvas preset menu</li>
+          <li>Scenes can start on an app, a game or a fullscreen window</li>
+          <li>A brightness range stretches only when you switch Stretch on</li>
+          <li>Iridia stops an OpenRGB server of its own that hangs, and leaves yours alone</li>
+          <li>The window works in narrow sizes, and its text can be selected and copied</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.4.9" date="2026-12-14">
       <description>
         <ul>

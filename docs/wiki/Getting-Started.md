@@ -23,7 +23,7 @@ Open **Iridia** from your app launcher. The chip in the header says whether Open
 | **Notifications** | Chosen LEDs flash when a desktop notification comes in (see [Notifications](Notifications.md)). |
 | **Scenes** | A different look while a game or a film is fullscreen, or while an app you pick is in front (see [Scenes](Scenes.md)). |
 | **Keybinds** | Builds commands for keyboard shortcuts and the line for your desktop's config. |
-| **Settings** | Appearance (font, size, window buttons, language, reduce motion), night mode and sleep, setups and backups, color calibration, color extraction, logging. |
+| **Settings** | Appearance (font, size, window buttons, reduce motion), night mode and sleep, setups and backups, color calibration, color extraction, logging. |
 | **Service** | The background daemon, starting at login, the OpenRGB connection, diagnostics, uninstalling. |
 | **Updates** | New versions, updating from the window, going back (see [Updates](Updates.md)). |
 

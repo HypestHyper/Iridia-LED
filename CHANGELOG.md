@@ -1,7 +1,24 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 — 2026-12-15
 
+- **New: the Canvas.** Play videos, GIFs and patterns over your room, set up on the Layout page: every
+  LED shows the pixel of the pattern it sits on. Put several patterns on the room and move, crop,
+  rotate, tint and speed them up. *Following the screen* shows a monitor as a pattern. Five built-in
+  patterns, each paintable with your own colours or the wallpaper's.
+- **New: canvas presets.** A preset keeps the layout, the patterns and where they lie, the smoothing and
+  averaging, and each strip's brightness. Switch between them in one click, from Home, or from a scene.
+- **New: Home** shows a neon miniature of your room, says what is playing, and has a canvas preset menu.
+  It re-flows in narrow windows, and so does the Favourites board.
+- **New: scenes start on an app or a game.** Hyprland, Sway, X11 and running processes are watched; Steam
+  games count, also inside gamescope; a scene can wait for a fullscreen window.
+- **New: Iridia stops a hung OpenRGB server of its own** after 2 minutes so the lights come back. An
+  OpenRGB you started yourself is never touched, and Iridia says when it is in the way.
+- **New: text in the window can be selected and copied.**
+- **Changed: the window is in British spelling only.** The Language menu and the Pirate, Posh and
+  French translations are gone; a saved language choice is ignored.
+- **Fixed: a lost or twisted frame when a clip restarted**, and strips flashing their own look while a
+  preset changed its layers.
 - **Brightness range: *Stretch* is now a switch.** A zone's brightness range used to always stretch the
   monitor's 0–100 across it. It now stretches only when the zone's *Stretch* switch is on, and otherwise
   just keeps the level between the range's floor and ceiling. Zones that already had a range when you

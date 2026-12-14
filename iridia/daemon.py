@@ -6,7 +6,6 @@ import math
 import os
 import shutil
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -340,6 +339,7 @@ class Daemon:
         # animations (see animations.py and animator.py)
         self._animator = Animator(self._send_frames)
         self.canvas = canvas.Canvas(self._canvas_ready)
+        self._canvas_import_lock = threading.Lock()
         self._canvas_import: dict | None = None     # {"name", "error"} while a clip is being added
         self._canvas_room = (0.0, 0.0, 1.0, 1.0)     # the Layout's corners, found when the video plays
         self._anim_keys: set = set()      # zones the animator sends (unless paused for a moment)
@@ -373,6 +373,7 @@ class Daemon:
         self._migrate_patterns()
         self._migrate_guessed_zones()
         self._migrate_swarms()
+        self._migrate_range_remap()
         self.logger.info(f"Started by: {self.started_by}")
         threading.Thread(target=self._migrate_openrgb_unit, daemon=True, name="openrgb-migrate").start()
         self.ipc.start()
@@ -3092,6 +3093,7 @@ class Daemon:
         if not follow and key in ccfg["bright_strips"]:                # or the one it has on the canvas
             own["manual_brightness"] = ccfg["bright_strips"][key]
         smooth, average = ccfg["smooth"], ccfg["average"]
+        room = self._canvas_room                                  # the one this job was planned with
         pts = self._canvas_points(key, n)
         spacing = pts[1] if pts else 16.6                        # the LEDs' distance apart on the canvas's layout
         tau = smooth * 0.35                                      # seconds an LED takes to catch up with its colour
@@ -3104,7 +3106,7 @@ class Daemon:
                 return None
             ov = self._ov(key) or {}
             b = ov["bright"] if ov.get("bright") is not None else self._brightness_now(key, own)
-            sig = canvas.blur_sigmas(layers, self._canvas_room, self.canvas.aspects(), frames, spacing, average)
+            sig = canvas.blur_sigmas(layers, room, self.canvas.aspects(), frames, spacing, average)
             rgb = canvas.render(n, assignment, layers, frames, self._canvas_default(zc, n), sig)   # the rest keep the strip's own colours
             now = time.monotonic()
             if tau > 0 and last["rgb"] is not None and now - last["t"] < 1.0:
@@ -3256,9 +3258,11 @@ class Daemon:
                 return {"ok": False, "error": "that screen is on the canvas already"}
             if len(layers) >= 12:
                 return {"ok": False, "error": "12 patterns at most"}
-            made = canvas.get_item(req["item"]) or {}
-            layers.append(canvas.clean_layer(dict({"palette": made.get("palette")}, **(req.get("fields") or {}),
-                                                  id=uuid.uuid4().hex[:8], item=req["item"])))
+            made, extra = canvas.get_item(req["item"]) or {}, req.get("fields") or {}
+            if not isinstance(extra, dict):
+                return {"ok": False, "error": "fields must be an object"}
+            layers.append(canvas.clean_layer({"palette": made.get("palette"), **extra,
+                                              "id": uuid.uuid4().hex[:8], "item": req["item"]}))
             cur["enabled"] = True
         elif i is None:
             return {"ok": False, "error": "no such pattern on the canvas"}
@@ -3274,7 +3278,7 @@ class Daemon:
             if not isinstance(fields, dict):
                 return {"ok": False, "error": "fields must be an object"}
             moving = {"x", "y", "w", "rot", "crop"} & set(fields)
-            if moving and (cur["locked"] or layers[i]["locked"]) and fields.get("locked") is not False:
+            if moving and (cur["locked"] or (layers[i]["locked"] and fields.get("locked") is not False)):
                 return {"ok": False, "error": "that pattern is locked"}
             layers[i] = canvas.clean_layer(dict(layers[i], **{k: v for k, v in fields.items() if k != "id"}))
         else:
@@ -3318,25 +3322,31 @@ class Daemon:
 
     def _cmd_canvas_import(self, req: dict) -> dict:
         """Add a video or GIF to the library, in the background (converting can take a while)."""
-        if self._canvas_import is not None and not self._canvas_import.get("error"):
-            return {"ok": False, "error": "already adding one"}
         path, name = req.get("path"), str(req.get("name") or "")
         if not isinstance(path, str) or not path:
             return {"ok": False, "error": "path is required"}
-        job = self._canvas_import = {"name": name or os.path.basename(path), "error": ""}
+        with self._canvas_import_lock:
+            if self._canvas_import is not None and not self._canvas_import.get("error"):
+                return {"ok": False, "error": "already adding one"}
+            job = self._canvas_import = {"name": name or os.path.basename(path), "error": ""}
 
         def work():
             try:
-                item = canvas.import_clip(path, name, to_gif=req.get("gif") is not False,
-                                          keep_original=req.get("keep") is True, palette=req.get("palette"))
-            except (ValueError, OSError, subprocess.SubprocessError) as e:
-                job["error"] = str(e)
-                self.logger.warning(f"Canvas import: {e}")
+                item = canvas.import_clip(path, name, palette=req.get("palette"))
+            except Exception as e:                  # any failure: else the thread dies and imports stay blocked
+                job["error"] = str(e) or e.__class__.__name__
+                self.logger.warning(f"Canvas import: {job['error']}")
                 return
-            self._canvas_import = None
-            if req.get("add", True):
-                self._cmd_canvas_layer({"action": "add", "item": item["id"]})
+            with self._canvas_import_lock:
+                self._canvas_import = None
             self.logger.info(f"Canvas: added {item['name']} ({item['bytes'] // 1024} KB)")
+            if req.get("add", True):
+                try:
+                    r = self._cmd_canvas_layer({"action": "add", "item": item["id"]})
+                except Exception as e:
+                    r = {"ok": False, "error": str(e)}
+                if not r.get("ok"):
+                    self.logger.warning(f"Canvas: {item['name']} is in the library but wasn't put on the room: {r.get('error')}")
         threading.Thread(target=work, daemon=True, name="iridia-canvas-import").start()
         return {"ok": True}
 
@@ -3351,7 +3361,8 @@ class Daemon:
             cur = self._canvas_cfg()
             cur["layers"] = [x for x in cur["layers"] if x["item"] != item]
             self.config.set("canvas", cur)
-        if not canvas.remove_item(item):
+            gone = canvas.remove_item(item)         # inside the lock: no layer can be added for it in between
+        if not gone:
             return {"ok": False, "error": "no such pattern"}
         return self._canvas_changed()
 
@@ -4559,7 +4570,9 @@ class Daemon:
                 return
             changed = []
             for name, dev in devices.items():
-                if not isinstance(dev, dict) or "swarm_ignored" in dev or "swarm_checked" in dev:   # checked by 1.4.9 too
+                if not isinstance(dev, dict) or "swarm_ignored" in dev:
+                    continue
+                if "swarm_checked" in dev and dev.get("enabled") is not False:    # 1.4.9 switched it off: still off, not yet ignored
                     continue
                 if self._swarm_cfg(dev):
                     dev["enabled"] = False
@@ -4569,6 +4582,22 @@ class Daemon:
             self.config.set("devices", devices)
         if changed:
             self.logger.info(f"Ignoring devices that list many one-LED zones (not strips): {', '.join(changed)}")
+
+    @_config_locked
+    def _migrate_range_remap(self):
+        """Before the Stretch switch, a brightness range always stretched the monitor's 0-100 across it:
+        zones that already had a range keep that, once."""
+        if self.config.get("range_remap_migrated"):
+            return
+        devices = self.config.get("devices", {})
+        for dev in devices.values():
+            zones = dev.get("zones") if isinstance(dev, dict) else None
+            for target in ([dev] + list(zones.values()) if isinstance(zones, dict) else [dev]):
+                br = target.get("brightness_range") if isinstance(target, dict) else None
+                if isinstance(br, list) and br != [0, 100] and "range_remap" not in target:
+                    target["range_remap"] = True
+        self.config.set("devices", devices)
+        self.config.set("range_remap_migrated", True)
 
     @_config_locked
     def _migrate_patterns(self):

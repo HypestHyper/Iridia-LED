@@ -113,6 +113,8 @@ class Setups:
             return out
         files = {}
         for item in index.get("items") or []:
+            if not isinstance(item, dict):
+                continue
             for fn in (item.get("file"), f"{item.get('id')}.png"):
                 path = os.path.join(self.lib_dir, str(fn))
                 if _LIB_FILE.match(str(fn)) and os.path.isfile(path):
@@ -131,8 +133,10 @@ class Setups:
         files = lib.get("files") if isinstance(lib.get("files"), dict) else {}
         now = _read_json(os.path.join(self.lib_dir, "library.json"))
         now = now if isinstance(now, dict) else {"items": []}
-        have = {i.get("id") for i in now.get("items") or []}
+        have = {i.get("id") for i in now.get("items") or [] if isinstance(i, dict)}
         for item in lib["index"].get("items") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                continue
             fn = str(item.get("file"))
             if item.get("id") in have or not _LIB_FILE.match(fn) or fn not in files:
                 continue
@@ -175,13 +179,16 @@ class Setups:
                 extra = []
             for f in extra:
                 _remove(os.path.join(cal_dir, f))
-        self._restore_library(data.get("canvas_library"))
+        try:
+            self._restore_library(data.get("canvas_library"))
+        except (OSError, ValueError, TypeError, AttributeError):         # a damaged library must not stop the rest
+            pass
         lays = {n: d for n, d in (data.get("canvas_layouts") or {}).items()
                 if _LAYOUT_ID.match(n) and isinstance(d, dict)}
         lay_dir = os.path.join(self.config_dir, "canvas-layouts")
         for n, d in lays.items():
             _atomic_write(os.path.join(lay_dir, f"{n}.json"), d)
-        if exact:
+        if exact and "canvas_layouts" in data:          # a setup saved before the canvas has no layouts to put back
             try:
                 gone = [f for f in os.listdir(lay_dir) if _LAYOUT_FILE.match(f) and f[:-5] not in lays]
             except OSError:

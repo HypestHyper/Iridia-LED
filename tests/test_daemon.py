@@ -1456,6 +1456,24 @@ def test_a_device_already_set_up_as_many_one_led_zones_is_ignored_once(d):
     assert d.config.get(("devices", "Mouse"))["enabled"] is True
 
 
+def test_a_device_1_4_9_switched_off_is_ignored_but_one_switched_back_on_is_not(d):
+    d.config.set("devices", {"Off": {"enabled": False, "swarm_checked": True, "zones": _swarm_zones()},
+                             "On": {"enabled": True, "swarm_checked": True, "zones": _swarm_zones()}})
+    d._migrate_swarms()
+    assert d.config.get(("devices", "Off"))["ignored"] and not d.config.get(("devices", "On")).get("ignored")
+
+
+def test_a_brightness_range_set_before_the_stretch_switch_keeps_stretching_once(d):
+    d.config.set("devices", {"A": {"enabled": True, "zones": {"z": {"brightness_range": [20, 60]},
+                                                              "y": {"brightness_range": [0, 100]}}}})
+    d._migrate_range_remap()
+    zones = d.config.get(("devices", "A"))["zones"]
+    assert zones["z"]["range_remap"] is True and "range_remap" not in zones["y"]
+    d.config.set(("devices", "A", "zones", "y", "brightness_range"), [10, 50])    # set later, with the switch off
+    d._migrate_range_remap()
+    assert "range_remap" not in d.config.get(("devices", "A"))["zones"]["y"]
+
+
 def test_one_led_zones_you_set_up_are_left_alone(d):
     zones = _swarm_zones()
     zones["Zone 0x0000"]["display_name"] = "Desk LED"
@@ -1645,6 +1663,10 @@ def test_canvas_layers_can_be_locked_and_are_checked(d, monkeypatch, tmp_path):
     assert _cmd(d, "canvas_layer", action="update", id=lid, fields={"locked": False, "x": 0.9})["ok"]
     _cmd(d, "set_canvas", locked=True)
     assert not _cmd(d, "canvas_layer", action="update", id=lid, fields={"w": 2.0})["ok"]
+    assert not _cmd(d, "canvas_layer", action="update", id=lid, fields={"x": 0.1, "locked": False})["ok"]   # the canvas lock holds
+    assert not _cmd(d, "canvas_layer", action="add", item="c1", fields=[1])["ok"]
+    assert _cmd(d, "canvas_layer", action="add", item="c1", fields={"id": "zz", "item": "x", "hue": 20})["ok"]
+    _cmd(d, "canvas_layer", action="remove", id=[x["id"] for x in _cmd(d, "status")["canvas"]["layers"]][-1])
     _cmd(d, "canvas_layer", action="add", item="c1")
     ids = [x["id"] for x in _cmd(d, "status")["canvas"]["layers"]]
     _cmd(d, "canvas_layer", action="raise", id=ids[0])

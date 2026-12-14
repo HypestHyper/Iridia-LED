@@ -1,5 +1,4 @@
 """Monitor brightness with ddcutil 1.x and 2.x (fake ones), and a laptop's backlight."""
-import os
 import time
 
 import pytest
@@ -11,7 +10,7 @@ from iridia import ddc as D
 def tools(tmp_path, monkeypatch):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("PATH", str(bin_dir))         # only the fake tools: a real ddcutil on this machine must not answer
     monkeypatch.setattr(D.DDCController, "BACKLIGHT", str(tmp_path / "backlight"))
 
     def ddcutil(version):

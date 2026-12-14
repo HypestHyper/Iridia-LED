@@ -104,3 +104,26 @@ def test_library_patterns_are_backed_up_and_only_missing_ones_restored(tmp_path)
     assert (lib / "aabbccdd.gif").read_bytes() == b"GIF-A" and (lib / "aabbccdd.png").read_bytes() == b"PNG-A"
     import json
     assert sorted(i["id"] for i in json.loads((lib / "library.json").read_text())["items"]) == ["11223344", "aabbccdd"]
+
+
+def test_an_old_setup_without_layouts_keeps_your_layout_copies(tmp_path):
+    s = Setups(str(tmp_path))
+    d = tmp_path / "canvas-layouts"
+    d.mkdir()
+    (d / "ab12cd34.json").write_text("{}")
+    old = {"iridia_setup": 1, "complete": True, "files": {"config.json": {}}}     # saved before the canvas existed
+    assert s.restore(old) is None and (d / "ab12cd34.json").exists()
+
+
+def test_a_damaged_library_entry_does_not_stop_a_restore(tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "library.json").write_text('{"items": [null, {"id": "aabbccdd", "name": "A", "file": "aabbccdd.gif"}]}')
+    (lib / "aabbccdd.gif").write_bytes(b"G")
+    (tmp_path / "config.json").write_text("{}")
+    s = Setups(str(tmp_path), lib_dir=str(lib))
+    data = s.capture("x")
+    assert list(data["canvas_library"]["files"]) == ["aabbccdd.gif"]
+    data["canvas_library"]["index"]["items"].append(5)
+    (tmp_path / "config.json").write_text('{"changed": 1}')
+    assert s.restore(data) is None and json.loads((tmp_path / "config.json").read_text()) == {}

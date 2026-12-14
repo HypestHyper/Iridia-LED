@@ -181,7 +181,7 @@ class Client:
         return self._ipc.send(dict(kw, cmd="canvas_preset"))
 
     def canvas_import(self, **kw) -> dict:
-        """Add a video or GIF to the library: path, gif (convert it), keep (the original too), name."""
+        """Add a video or GIF to the library: path, name."""
         return self._ipc.send(dict(kw, cmd="canvas_import"))
 
     def canvas_screen(self, on: bool, source: str | None = None) -> dict:

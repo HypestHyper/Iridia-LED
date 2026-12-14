@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- **Brightness range: *Stretch* is now a switch.** A zone's brightness range used to always stretch the
+  monitor's 0–100 across it. It now stretches only when the zone's *Stretch* switch is on, and otherwise
+  just keeps the level between the range's floor and ceiling. Zones that already had a range when you
+  update get *Stretch* switched on once, so nothing changes for them; turn it off per zone if you want
+  the floor and ceiling instead.
+- **Canvas: videos are converted to small GIFs.** *Import a video or GIF* always makes a GIF; the
+  convert and keep-the-original switches are gone (clips already in the library keep working). A tall
+  clip is decoded narrower, so it uses no more memory than a wide one, and a failed import leaves no
+  half-made files.
+- **Fixed: following the screen drifted dark** (black stayed black but white stopped at 244). It now
+  reaches the full range. An unanswered share dialog no longer blocks adding the screen again, and an
+  old capture can't end a new one.
+- **Fixed: the canvas on Home** showed *Canvas off* while a canvas without a saved preset played.
+- **Fixed: a clip kept its place** when its speed changed, instead of jumping to another frame.
+- **Fixed: restoring an older setup** no longer deletes your canvas layout copies, and a damaged library
+  entry no longer stops the rest of a restore.
+- **Fixed: a locked canvas** now stays locked against moves that also say *unlock this pattern*.
+
 ## 1.4.9 — 2026-12-14
 
 - **New: ignore a whole device.** A strip's ⋮ menu has *Ignore this device*: Iridia sends it nothing,

@@ -475,7 +475,6 @@ class CanvasPage:
         self._send_jobs: dict[str, dict] = {}
         self._structure = None
         self._lib_sig = None
-        self._to_gif, self._keep = True, False
         self._preset_sig = self._layout_sig = None
         self._quiet = False
         self._editor = None
@@ -558,11 +557,6 @@ class CanvasPage:
         self._tiles = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=8,
                                   column_spacing=10, row_spacing=10, homogeneous=False)
         c.append(self._tiles)
-        row, self._gif_sw = switch_row(_("Convert to a small GIF (saves space)"), True,
-                                       lambda v: setattr(self, "_to_gif", v))
-        c.append(row)
-        row, self._keep_sw = switch_row(_("Keep the original file too"), False, lambda v: setattr(self, "_keep", v))
-        c.append(row)
         c.append(hbox(10, button(_("Import a video or GIF…"), "add", "tonal small", self._choose)))
         self._import = label("", ("small", "dim"), wrap=True)
         c.append(self._import)
@@ -1034,7 +1028,7 @@ class CanvasPage:
 
     def _choose(self):
         def go(path):
-            self.app.bg(lambda: self.app.client.canvas_import(path=path, gif=self._to_gif, keep=self._keep),
+            self.app.bg(lambda: self.app.client.canvas_import(path=path),
                         self._sent)
         dialogs.open_file(self.app, _("Choose a video or GIF"), go, patterns=VIDEO_PATTERNS, name=_("Videos"))
 

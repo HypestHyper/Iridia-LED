@@ -88,6 +88,10 @@ class ScreenPlayer(Player):
                     diff = sum(ImageStat.Stat(ImageChops.difference(shown, target)).mean) / 765.0
                     tau /= 1.0 + self.react * REACT_GAIN * diff
                 shown = Image.blend(shown, target, 1.0 - math.exp(-(now - last) / tau))
+                # blend() truncates, so a small step never moved a channel: always take at least one level
+                up, down = (d.point(lambda v: 1 if v else 0) for d in (ImageChops.subtract(target, shown),
+                                                                      ImageChops.subtract(shown, target)))
+                shown = ImageChops.subtract(ImageChops.add(shown, up), down)
             last = now
             with self._lock:
                 if gen != self._gen:
@@ -145,11 +149,14 @@ class ScreenPlayer(Player):
                     loop.quit()
                     return False
                 return True
-            GLib.timeout_add(500, tick)
+            src = GLib.timeout_source_new(500)          # on this thread's context: timeout_add would use the default one
+            src.set_callback(tick)
+            src.attach(ctx)
             try:
                 call(method, (*first, dict(opts, handle_token=GLib.Variant("s", tok))), sig)
                 loop.run()
             finally:
+                src.destroy()
                 bus.signal_unsubscribe(sub)
             if "r" not in got:
                 return None
@@ -163,6 +170,7 @@ class ScreenPlayer(Player):
         if res is None:
             return
         session = res["session_handle"]
+        proc = None
         try:
             opts = {"types": v("u", 1), "cursor_mode": v("u", 1), "multiple": v("b", False), "persist_mode": v("u", 2)}
             try:
@@ -210,8 +218,8 @@ class ScreenPlayer(Player):
                     img = Image.new("RGB", (w, h), img.resize((1, 1), Image.BOX).getpixel((0, 0)))
                 self._target = img
         finally:
-            if self._proc is not None and self._proc.poll() is None:
-                self._proc.terminate()
+            if proc is not None and proc.poll() is None:      # ours: a newer capture's process is left alone
+                proc.terminate()
             try:
                 bus.call_sync(f"{P}.Desktop", session, f"{P}.Session", "Close", None, None, Gio.DBusCallFlags.NONE, -1, None)
             except GLib.Error:

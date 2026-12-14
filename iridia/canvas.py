@@ -28,6 +28,7 @@ RGB = tuple[int, int, int]
 FITS = ("cover", "contain", "stretch")
 FRAME_W = 160                    # decoded width: an LED sits on a pixel, a strip is a few dozen of them
 FPS = 20                         # frames a second in the library and in memory
+MAX_PIXELS = FRAME_W * FRAME_W * 9 // 16      # a frame's area at most: that of a 16:9 one
 MAX_SECONDS = 60                 # longer clips are cut here: 60 s is about 50 MB in memory
 BLEND_SEC = 0.5                  # how long the loop's end fades into its start
 LIB_DIR = os.path.expanduser("~/.local/share/iridia/canvas")
@@ -53,7 +54,11 @@ def probe(path: str) -> tuple[int, int] | None:
 def frame_size(video: tuple[int, int]) -> tuple[int, int]:
     """The size frames are decoded at: FRAME_W wide (less for a tiny video), the video's own shape."""
     w = min(FRAME_W, video[0])
-    return w, max(1, round(w * video[1] / video[0]))
+    h = max(1, round(w * video[1] / video[0]))
+    if w * h > MAX_PIXELS:                           # a tall clip gets narrower, so it costs no more memory than a wide one
+        k = math.sqrt(MAX_PIXELS / (w * h))
+        w, h = max(1, round(w * k)), max(1, round(h * k))
+    return w, h
 
 
 class Player:
@@ -64,7 +69,8 @@ class Player:
     def __init__(self):
         self._lock = threading.Lock()
         self._frames: list[bytes] = []
-        self._t0 = time.monotonic()
+        self._at = time.monotonic()       # when _pos was last moved on
+        self._pos = 0.0                   # frames played so far (kept, so a speed change doesn't jump the clip)
         self._gen = 0                    # which start() a finished decode belongs to
         self.size: tuple[int, int] | None = None
         self.path = ""
@@ -75,9 +81,11 @@ class Player:
     def start(self, path: str, blend: bool = True, on_ready=None):
         self.stop()
         path = os.path.expanduser(path)
-        self.path, self.error, self.loading = path, "", True
-        self._gen += 1
-        threading.Thread(target=self._load, args=(self._gen, path, blend, on_ready), daemon=True,
+        with self._lock:
+            self.path, self.error, self.loading = path, "", True
+            self._gen += 1
+            gen = self._gen
+        threading.Thread(target=self._load, args=(gen, path, blend, on_ready), daemon=True,
                          name="iridia-canvas-load").start()
 
     def _load(self, gen, path, blend, on_ready):
@@ -85,22 +93,23 @@ class Player:
             frames, size = decode(path)
             if blend:
                 frames = loop_blend(frames, int(FPS * BLEND_SEC))
-        except ValueError as e:
-            if gen == self._gen:
-                self.error, self.loading = str(e), False
+        except Exception as e:                   # ValueError says why; anything else must not leave it "loading"
+            with self._lock:
+                if gen == self._gen:
+                    self.error, self.loading = str(e) or e.__class__.__name__, False
             logger.warning(f"Canvas: {e}")
             return
         with self._lock:
             if gen != self._gen:
                 return
-            self._frames, self.size, self._t0, self.loading = frames, size, time.monotonic(), False
+            self._frames, self.size, self._at, self._pos, self.loading = frames, size, time.monotonic(), 0.0, False
         logger.info(f"Canvas loaded {os.path.basename(path)}: {len(frames)} frames at {size[0]}x{size[1]}")
         if on_ready:
             on_ready()
 
     def stop(self):
-        self._gen += 1
         with self._lock:
+            self._gen += 1
             self._frames, self.size, self.loading = [], None, False
 
     def running(self) -> bool:
@@ -109,15 +118,22 @@ class Player:
     def latest(self, smooth: bool = False):
         """(the frame to show now, its number), or None while nothing is loaded. With smooth, also the
         next frame and how far between the two we are: (frame, number, next, 0..1)."""
+        return self.snapshot(smooth)[0]
+
+    def snapshot(self, smooth: bool = False):
+        """latest() and the size of the frames it came from, read together: a clip that restarts at another
+        size can't hand out one clip's frame with the other's size."""
         with self._lock:
             n = len(self._frames)
             if not n:
-                return None
-            pos = (time.monotonic() - self._t0) * FPS * max(self.speed, 0.05)
+                return None, self.size
+            now = time.monotonic()
+            self._pos += (now - self._at) * FPS * max(self.speed, 0.05)
+            self._at, pos = now, self._pos
             i = int(pos) % n
             if smooth:
-                return self._frames[i], i, self._frames[(i + 1) % n], pos - int(pos)
-            return self._frames[i], i
+                return (self._frames[i], i, self._frames[(i + 1) % n], pos - int(pos)), self.size
+            return (self._frames[i], i), self.size
 
 
 def decode(path: str) -> tuple[list[bytes], tuple[int, int]]:
@@ -175,11 +191,21 @@ def _lib_file() -> str:
     return os.path.join(LIB_DIR, "library.json")
 
 
+_LIB_LOCK = threading.Lock()         # the index is read, changed and written back from several threads
+
+
 def library() -> list[dict]:
     try:
         with open(_lib_file(), encoding="utf-8") as f:
             items = json.load(f).get("items", [])
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, AttributeError) as e:      # damaged: keep it aside, so the next save doesn't erase it
+        logger.warning(f"Canvas library index unreadable ({e}); kept as library.json.damaged")
+        try:
+            os.replace(_lib_file(), _lib_file() + ".damaged")
+        except OSError:
+            pass
         return []
     return [i for i in items if isinstance(i, dict) and isinstance(i.get("id"), str) and i.get("file")]
 
@@ -194,13 +220,14 @@ def _save_library(items: list[dict]):
 
 def rename_item(item_id: str, name: str) -> bool:
     """Give a library clip another name (the one its tuning and layer list show by default)."""
-    items = library()
-    item = next((i for i in items if i["id"] == item_id), None)
     name = clean_name(name)
-    if item is None or not name:
-        return False
-    item["name"] = name
-    _save_library(items)
+    with _LIB_LOCK:
+        items = library()
+        item = next((i for i in items if i["id"] == item_id), None)
+        if item is None or not name:
+            return False
+        item["name"] = name
+        _save_library(items)
     return True
 
 
@@ -226,9 +253,9 @@ def get_item(item_id: str) -> dict | None:
     return next((i for i in library() if i["id"] == item_id), None)
 
 
-def import_clip(src: str, name: str = "", to_gif: bool = True, keep_original: bool = False, palette=None) -> dict:
-    """Add a video or GIF to the library: as a small GIF (the first MAX_SECONDS, FRAME_W wide) or as
-    a copy of the file, and the original too if asked. Returns the item; ValueError says why not."""
+def import_clip(src: str, name: str = "", palette=None) -> dict:
+    """Add a video or GIF to the library, converted to a small GIF (the first MAX_SECONDS, FRAME_W wide at most).
+    Returns the item; ValueError says why not."""
     src = os.path.expanduser(src)
     if not available():
         raise ValueError("ffmpeg isn't installed")
@@ -239,55 +266,54 @@ def import_clip(src: str, name: str = "", to_gif: bool = True, keep_original: bo
         raise ValueError("that isn't a video ffmpeg can read")
     os.makedirs(LIB_DIR, exist_ok=True)
     cid = uuid.uuid4().hex[:8]
-    ext = os.path.splitext(src)[1].lower() or ".mp4"
     w, h = frame_size(video)
     item = {"id": cid, "name": name or os.path.splitext(os.path.basename(src))[0], "added": int(time.time()),
-            "width": w, "height": h}
-    if to_gif:
-        item["file"] = f"{cid}.gif"
+            "width": w, "height": h, "file": f"{cid}.gif"}
+    try:
         r = subprocess.run(
             ["ffmpeg", "-hide_banner", "-loglevel", "error", "-t", str(MAX_SECONDS), "-i", src, "-an", "-vf",
              f"fps={FPS},scale={w}:{h}:flags=area,split[a][b];[a]palettegen=stats_mode=diff[p];"
              "[b][p]paletteuse=dither=none", "-loop", "0", item_path(item)], capture_output=True, timeout=600)
         if r.returncode != 0:
             raise ValueError("couldn't convert it: " + r.stderr.decode(errors="replace").strip()[-200:])
-        if keep_original:
-            item["original"] = f"{cid}-original{ext}"
-    else:
-        item["file"] = f"{cid}{ext}"
-        shutil.copy2(src, item_path(item))
-    if item.get("original"):
-        shutil.copy2(src, os.path.join(LIB_DIR, item["original"]))
-    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", item_path(item), "-frames:v", "1",
-                    "-vf", f"scale={w}:{h}", os.path.join(LIB_DIR, f"{cid}.png")], capture_output=True, timeout=60)
-    pal = clean_palette(palette)
-    if pal:                                      # a clip made to be painted: it comes with colours, and so does its picture
-        item["palette"] = pal
-        png = os.path.join(LIB_DIR, f"{cid}.png")
-        try:
-            from PIL import Image
-            im = Image.open(png).convert("RGB")
-            Image.frombytes("RGB", im.size, recolor(im.tobytes(), im.size, tuple(pal))).save(png)
-        except OSError:
-            pass
-    item["bytes"] = sum(os.path.getsize(os.path.join(LIB_DIR, f)) for f in (item["file"], item.get("original"))
-                        if f and os.path.isfile(os.path.join(LIB_DIR, f)))
-    _save_library(library() + [item])
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", item_path(item), "-frames:v", "1",
+                        "-vf", f"scale={w}:{h}", os.path.join(LIB_DIR, f"{cid}.png")], capture_output=True, timeout=60)
+        pal = clean_palette(palette)
+        if pal:                                      # a clip made to be painted: it comes with colours, and so does its picture
+            item["palette"] = pal
+            png = os.path.join(LIB_DIR, f"{cid}.png")
+            try:
+                from PIL import Image
+                im = Image.open(png).convert("RGB")
+                Image.frombytes("RGB", im.size, recolor(im.tobytes(), im.size, tuple(pal))).save(png)
+            except OSError:
+                pass
+        item["bytes"] = os.path.getsize(item_path(item))
+        with _LIB_LOCK:
+            _save_library(library() + [item])
+    except BaseException:                            # no half-added clip left behind
+        for f in (item["file"], f"{cid}.png"):
+            try:
+                os.remove(os.path.join(LIB_DIR, f))
+            except OSError:
+                pass
+        raise
     return item
 
 
 def remove_item(item_id: str) -> bool:
-    items = library()
-    gone = next((i for i in items if i["id"] == item_id), None)
-    if gone is None:
-        return False
+    with _LIB_LOCK:
+        items = library()
+        gone = next((i for i in items if i["id"] == item_id), None)
+        if gone is None:
+            return False
+        _save_library([i for i in items if i["id"] != item_id])
     for f in (gone["file"], gone.get("original"), f"{item_id}.png"):
         if f:
             try:
                 os.remove(os.path.join(LIB_DIR, f))
             except OSError:
                 pass
-    _save_library([i for i in items if i["id"] != item_id])
     return True
 
 
@@ -644,23 +670,24 @@ class Canvas:
                     want[layer["id"]] = (item["id"], False, layer["speed"])
                 elif item and os.path.isfile(item_path(item)):
                     want[layer["id"]] = (item_path(item), layer["blend"], layer["speed"])
+        players, started = dict(self.players), dict(self._started)      # swapped in whole at the end: frames() reads these live
         spare: dict[tuple, Player] = {}                  # players whose layer went: another layer with the same clip takes over
-        for lid in [k for k in self.players if k not in want]:
-            p, key = self.players.pop(lid), self._started.pop(lid, None)
+        for lid in [k for k in players if k not in want]:
+            p, key = players.pop(lid), started.pop(lid, None)
             if key in spare or key is None:
                 p.stop()
             else:
                 spare[key] = p
         for lid, (path, blend, speed) in want.items():
-            p = self.players.get(lid)
+            p = players.get(lid)
             if p is None and (path, blend) in spare:     # a preset's layers have their own ids: keep the stream running
-                p = self.players[lid] = spare.pop((path, blend))
-                self._started[lid] = (path, blend)
+                p = players[lid] = spare.pop((path, blend))
+                started[lid] = (path, blend)
             if p is None:
                 from iridia.screencast import ScreenPlayer       # only loaded when the screen is used
-                p = self.players[lid] = ScreenPlayer(path) if is_screen(path) else Player()
-            if self._started.get(lid) != (path, blend):
-                self._started[lid] = (path, blend)
+                p = players[lid] = ScreenPlayer(path) if is_screen(path) else Player()
+            if started.get(lid) != (path, blend):
+                started[lid] = (path, blend)
                 p.start(path, blend, self.on_ready)
             p.speed = speed
             layer = next(x for x in cfg["layers"] if x["id"] == lid)
@@ -668,29 +695,39 @@ class Canvas:
                 p.ease, p.react, p.mean = layer["ease"], layer["react"], layer["mean"]
         for p in spare.values():
             p.stop()
-        return any(p.running() for p in self.players.values())
+        self.players, self._started = players, started
+        return any(p.running() for p in players.values())
 
     def frames(self, smooth: bool = False, wall=()) -> dict:
         """layer id -> (frame bytes, size) for the layers that are playing; with smooth, (frame, size, next
         frame, how far towards it). Layers with a palette come painted with it (wall: the wallpaper's colours)."""
         out = {}
-        for lid, p in self.players.items():
-            got = p.latest(smooth)
-            if got is not None:
+        for lid, p in list(self.players.items()):      # sync()/stop() change these on another thread
+            got, size = p.snapshot(smooth)
+            if got is not None and size:
                 pal = palette_of(self._layers.get(lid) or {}, wall)
-                cur = recolor(got[0], p.size, pal) if pal else got[0]
-                nxt = ((recolor(got[2], p.size, pal) if pal else got[2], got[3]) if smooth else ())
-                out[lid] = (cur, p.size) + nxt
+                cur = recolor(got[0], size, pal) if pal else got[0]
+                nxt = ((recolor(got[2], size, pal) if pal else got[2], got[3]) if smooth else ())
+                out[lid] = (cur, size) + nxt
         return out
 
     def aspects(self) -> dict[str, float]:
-        return {lid: p.size[0] / p.size[1] for lid, p in self.players.items() if p.running() and p.size}
+        out = {}
+        for lid, p in list(self.players.items()):
+            size = p.size
+            if size and p.running():
+                out[lid] = size[0] / size[1]
+        return out
 
     def status(self) -> dict:
-        return {lid: {"running": p.running(), "loading": p.loading, "error": p.error,
-                      "size": list(p.size) if p.size else None} for lid, p in self.players.items()}
+        out = {}
+        for lid, p in list(self.players.items()):
+            size = p.size
+            out[lid] = {"running": p.running(), "loading": p.loading, "error": p.error,
+                        "size": list(size) if size else None}
+        return out
 
     def stop(self):
-        for p in self.players.values():
+        for p in list(self.players.values()):
             p.stop()
         self.players, self._started = {}, {}

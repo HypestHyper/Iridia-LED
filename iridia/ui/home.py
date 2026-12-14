@@ -288,7 +288,7 @@ class Hero(Gtk.Overlay):
             names.append(n)
         self._canvas_ids = [""] + [p["id"] for p in presets]
         self._canvas_names = names
-        shown = names[self._canvas_ids.index(active)] if on and active in self._canvas_ids else "" if on else off
+        shown = names[self._canvas_ids.index(active)] if on and active and active in self._canvas_ids else "" if on else off
         self.canvas_pick.set_items(names, shown)
 
     def _pick_canvas(self, name: str):

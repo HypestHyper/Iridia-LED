@@ -161,19 +161,31 @@ def test_adjust_turns_hue_scales_saturation_and_brightness():
 def test_the_library_keeps_imports_as_small_gifs(tmp_path, monkeypatch):
     monkeypatch.setattr(canvas, "LIB_DIR", str(tmp_path / "lib"))
     src = _clip(tmp_path)
-    a = canvas.import_clip(src, to_gif=True, keep_original=False)
-    b = canvas.import_clip(src, name="Both", to_gif=True, keep_original=True)
-    c = canvas.import_clip(src, to_gif=False)
-    assert a["file"].endswith(".gif") and "original" not in a and a["name"] == "red"
-    assert b["name"] == "Both" and os.path.isfile(os.path.join(canvas.LIB_DIR, b["original"]))
-    assert c["file"].endswith(".mp4")
-    assert [i["id"] for i in canvas.library()] == [a["id"], b["id"], c["id"]]
+    a = canvas.import_clip(src)
+    b = canvas.import_clip(src, name="Second")
+    assert a["file"].endswith(".gif") and a["name"] == "red" and b["name"] == "Second"
+    assert [i["id"] for i in canvas.library()] == [a["id"], b["id"]]
     frames, size = canvas.decode(canvas.item_path(a))
     assert size == (64, 36) and frames[0][0] > 200               # the GIF still plays, and is still red
     assert os.path.isfile(os.path.join(canvas.LIB_DIR, a["id"] + ".png"))
     assert canvas.remove_item(b["id"]) and canvas.get_item(b["id"]) is None
-    assert not os.path.exists(os.path.join(canvas.LIB_DIR, b["original"]))
+    assert not os.path.exists(os.path.join(canvas.LIB_DIR, b["file"]))
     assert not canvas.remove_item("nothere")
+
+
+def test_a_tall_clip_costs_no_more_than_a_wide_one():
+    w, h = canvas.frame_size((1080, 1920))
+    assert w * h <= canvas.MAX_PIXELS and h > w
+    assert canvas.frame_size((1920, 1080)) == (160, 90)
+
+
+@needs_ffmpeg
+def test_a_failed_import_leaves_nothing_behind(tmp_path, monkeypatch):
+    monkeypatch.setattr(canvas, "LIB_DIR", str(tmp_path / "lib"))
+    monkeypatch.setattr(canvas, "_save_library", lambda items: (_ for _ in ()).throw(OSError("disk")))
+    with pytest.raises(OSError):
+        canvas.import_clip(_clip(tmp_path))
+    assert os.listdir(canvas.LIB_DIR) == []
 
 
 def test_the_rooms_edge_is_still_on_the_video():
@@ -376,10 +388,39 @@ def test_a_layer_takes_its_own_palette_or_the_wallpapers():
 def test_frames_come_painted_when_the_layer_has_a_palette():
     class P:
         size = (2, 1)
-        def latest(self, smooth=False):
-            return (bytes([0, 0, 0, 255, 255, 255]), 0)
+        def snapshot(self, smooth=False):
+            return (bytes([0, 0, 0, 255, 255, 255]), 0), (2, 1)
     c = canvas.Canvas()
     c.players = {"a": P(), "b": P()}
     c._layers = {"a": {"palette": ["0000ff", "ffff00"]}, "b": {}}
     out = c.frames()
     assert out["a"][0] == bytes([0, 0, 255, 255, 255, 0]) and out["b"][0] == bytes([0, 0, 0, 255, 255, 255])
+
+
+def test_a_players_frame_and_size_come_from_the_same_moment():
+    p = canvas.Player()
+    p._frames, p.size = [b"\x00" * 6], (2, 1)
+    got, size = p.snapshot()
+    assert got[0] == b"\x00" * 6 and size == (2, 1)
+    p.stop()
+    assert p.snapshot() == (None, None)
+
+
+def test_a_loader_that_fails_oddly_still_ends_loading(monkeypatch):
+    def boom(path):
+        raise MemoryError("no room")
+    monkeypatch.setattr(canvas, "decode", boom)
+    p = canvas.Player()
+    p.start("x.gif", blend=False)
+    for _ in range(100):
+        if not p.loading:
+            break
+        time.sleep(0.02)
+    assert not p.loading and "no room" in p.error
+
+
+def test_a_damaged_library_index_is_kept_not_overwritten(tmp_path, monkeypatch):
+    monkeypatch.setattr(canvas, "LIB_DIR", str(tmp_path))
+    (tmp_path / "library.json").write_text("{not json")
+    assert canvas.library() == []
+    assert (tmp_path / "library.json.damaged").read_text() == "{not json"

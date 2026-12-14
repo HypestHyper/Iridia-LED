@@ -14,7 +14,10 @@ gi.require_foreign("cairo")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from iridia.i18n import _, ngettext
-from iridia import assets, diagnostics, i18n, theme  # noqa: E402
+from iridia import assets, canvas, diagnostics, i18n, notifyflash, theme  # noqa: E402
+from iridia import layout as layout_mod  # noqa: E402
+from iridia import sections as zone_sections  # noqa: E402
+from iridia.layout import Layout  # noqa: E402
 from iridia.calibration import DEFAULT_NAME, valid_name  # noqa: E402
 from iridia.client import Client  # noqa: E402
 from iridia.config import Config  # noqa: E402
@@ -25,7 +28,7 @@ from iridia.ui.colorpicker import pick_color as _pick_color  # noqa: E402
 from iridia.ui.layout_tab import LayoutTab  # noqa: E402
 from iridia.ui import style as ui_style  # noqa: E402
 from iridia.ui.style import Style  # noqa: E402
-from iridia.ui.widgets import (Animator, Chip, Dropdown, Group, LoadingIndicator, QuickColors, Snackbar, Spin, Swatch,  # noqa: E402
+from iridia.ui.widgets import (Animator, Chip, Dropdown, Group, LoadingIndicator, QuickColors, Notice, Snackbar, Spin, Swatch,  # noqa: E402
                                button, card, divider, hbox, icon, label, rgb, section, set_button_text,
                                shape_path, spring, switch_row, vbox, wrap_row)
 from iridia.ui.keybinds_tab import KeybindsPage  # noqa: E402
@@ -431,6 +434,7 @@ class IridiaWindow(Gtk.ApplicationWindow):
         first = None
         pages_def = (("status", _("Home"), "home"), ("devices", _("Devices"), "developer_board"),
                      ("layout", _("Layout"), "polyline"), ("scenes", _("Scenes"), "sports_esports"),
+                     ("canvas", _("Canvas"), "motion_photos_on"),
                      None,
                      ("notify", _("Notifications"), "bolt"), ("keybinds", _("Keybinds"), "keyboard"),
                      ("service", _("Service"), "build"), ("updates", _("Updates"), "download"),
@@ -449,16 +453,21 @@ class IridiaWindow(Gtk.ApplicationWindow):
             key, text, ico = item
             b = Gtk.ToggleButton()
             glyph = icon(ico)
-            if key == "updates":
-                # a small dot on the icon while there's a newer version (shown in the narrow rail too)
+            if key in ("updates", "canvas"):
+                # a small dot on the icon while there's a newer version, or while the canvas plays (shown in
+                # the narrow rail too)
                 ov = Gtk.Overlay()
                 ov.set_child(glyph)
-                self._upd_dot = Gtk.Box(halign=Gtk.Align.END, valign=Gtk.Align.START)
-                self._upd_dot.add_css_class("badge-dot")
-                self._upd_dot.set_can_target(False)
-                self._upd_dot.set_visible(False)
-                ov.add_overlay(self._upd_dot)
+                dot = Gtk.Box(halign=Gtk.Align.END, valign=Gtk.Align.START)
+                dot.add_css_class("badge-dot")
+                dot.set_can_target(False)
+                dot.set_visible(False)
+                ov.add_overlay(dot)
                 glyph = ov
+                if key == "updates":
+                    self._upd_dot = dot
+                else:
+                    self._canvas_dot = dot
             b.set_child(hbox(12, glyph, Gtk.Label(label=text, xalign=0.0)))
             b.set_tooltip_text(text)
             if first is None:
@@ -477,7 +486,7 @@ class IridiaWindow(Gtk.ApplicationWindow):
         content.set_margin_bottom(10)
         self._layout_tab = LayoutTab(self)
         pages = {}
-        for key in ("status", "devices", "layout", "notify", "scenes", "keybinds", "settings", "service",
+        for key in ("status", "devices", "layout", "notify", "scenes", "canvas", "keybinds", "settings", "service",
                     "updates"):
             if key == "layout":
                 self._stack.add_named(self._layout_tab, key)
@@ -510,12 +519,16 @@ class IridiaWindow(Gtk.ApplicationWindow):
         self._keybinds = KeybindsPage(self, pages["keybinds"])
         from iridia.ui.scenes_tab import ScenesPage
         self._scenes = ScenesPage(self, pages["scenes"])
+        from iridia.ui.canvas_tab import CanvasPage
+        self._canvas = CanvasPage(self, pages["canvas"])
         content.append(self._stack)
         root.append(content)
 
         overlay.set_child(root)
         self._snack = Snackbar()
         overlay.add_overlay(self._snack)
+        self.notice = Notice()
+        overlay.add_overlay(self.notice)
         self.set_child(overlay)
 
         self._build_status()
@@ -654,6 +667,7 @@ class IridiaWindow(Gtk.ApplicationWindow):
         then your Favourites."""
         from iridia.ui.home import Hero
         p = self._status_page
+        self._canvas_banners = []
         self._hero = Hero(self)
         self._hero.set_margin_top(6)
         p.append(self._hero)
@@ -815,8 +829,43 @@ class IridiaWindow(Gtk.ApplicationWindow):
     # ============================================================ devices tab
     def _build_devices(self):
         self._dev_box = self._devices_page
+        self._dev_banner = self._canvas_banner()
+        self._dev_box.append(self._dev_banner)
         from iridia.ui.netlights_card import NetLightsCard
         self._net_card = NetLightsCard(self)     # kept across rebuilds: appended last each time
+
+    def _canvas_banner(self):
+        """A strip across the top of Home and Devices while the canvas plays, so you know why the lights
+        aren't following their own looks."""
+        text = label("", ("body",), wrap=True)
+        text.set_hexpand(True)
+        row = hbox(12, icon("motion_photos_on"), text,
+                   button(_("Stop"), "stop", "tonal small", lambda: self.bg(lambda: self.client.set_canvas(enabled=False))),
+                   button(_("Open Canvas"), "motion_photos_on", "text small", lambda: self._tabs["canvas"].set_active(True)))
+        box = card()
+        box.append(row)
+        box.set_visible(False)
+        box.text = text
+        self._canvas_banners.append(box)
+        return box
+
+    def _canvas_indicator(self, st):
+        cv = st.get("canvas") or {}
+        live = [x for x in cv.get("layers", []) if x.get("running") and not x.get("hidden")]
+        on = bool(cv.get("enabled")) and bool(live)
+        names = {i["id"]: i["name"] for i in cv.get("library", [])} | {s: canvas.screen_name(s) for s in canvas.SCREENS}
+        shown = ", ".join(dict.fromkeys(names.get(x["item"], "?") for x in live))
+        for b in self._canvas_banners:
+            b.set_visible(on)
+            b.text.set_label(_("Canvas is on: {names} is playing over your strips, so the ones it covers aren't "
+                               "following their own look.").format(names=shown))
+        self._canvas_dot.set_visible(on)
+        self._hero.set_presets(cv.get("presets", []), cv.get("preset", ""), bool(cv.get("enabled")))
+        if self._hero.mini not in self._canvas.watch:           # Home's picture and the Layout tab follow the canvas too
+            self._canvas.watch += [self._hero.mini, self._layout_tab.cv]
+            self._canvas.sinks.append(self._layout_tab.set_canvas_colors)
+            self._canvas.home_sinks.append(self._hero.mini.set_dots)
+        self._tabs["canvas"].set_tooltip_text(_("Canvas: playing") if on else _("Canvas"))
 
     def _clear(self, box):
         c = box.get_first_child()
@@ -824,6 +873,8 @@ class IridiaWindow(Gtk.ApplicationWindow):
             n = c.get_next_sibling()
             box.remove(c)
             c = n
+        if box is getattr(self, "_dev_box", None):
+            box.append(self._dev_banner)
 
     def _show_daemon_down(self):
         if self._down:
@@ -1709,8 +1760,6 @@ class IridiaWindow(Gtk.ApplicationWindow):
     # ------------------------------------------------------------ notifications
     def _mark_notify_leds(self, n):
         """The Devices tab: which LEDs of each strip flash for notifications."""
-        from iridia import notifyflash
-        from iridia import sections as zone_sections
         targets = n.get("targets") or []
         for key, c in self._zone_cards.items():
             d, _sep, z = key.partition("|")
@@ -1753,94 +1802,111 @@ class IridiaWindow(Gtk.ApplicationWindow):
         self._layout_tab.pick_tool("notify")
 
     def _build_notify_settings(self, p):
+        from iridia.ui.layout_notify import DIRECTION_NAMES, EFFECT_NAMES, MOVING_EFFECTS, MiniSlider
+
+        def fold(title, *children):
+            e = Gtk.Expander(label=title)
+            e.add_css_class("plain-expander")
+            b = vbox(10, *children)
+            b.set_margin_top(10)
+            e.set_child(b)
+            return e
+
         p.append(section(_("Notifications"), _("Flash some LEDs when a desktop notification comes in. Iridia only "
                                                "sees which app sent it, never what it says."), top=4))
-        c = card(inner=False)
-        c.append(label(_("On the map"), ("heading",)))
-        c.append(label(_("Choose the LEDs, paint their colours and set the A and B points a moving flash runs "
-                         "between, on the Layout page."), ("small", "dim"), wrap=True))
-        emap = button(_("Edit on the map"), "polyline", "tonal small", self.open_notify_map)
-        emap.set_halign(Gtk.Align.START)
-        c.append(emap)
-        p.append(c)
-        c = card()
         n = self.config.get("notify", {}) or {}
         self._nt = {}
+        # 1: on or off, and a try
+        c = card()
         row, self._nt["enabled"] = switch_row(_("Flash LEDs for notifications"), bool(n.get("enabled", False)),
                                               lambda v: self._notify_set(enabled=v))
         c.append(row)
-        c.append(label(_("Which LEDs"), ("body",)))
-        c.append(label(_("Or pick them on the Layout page with the Notifications tool, which also sets the A and B "
-                         "points a moving flash runs between."), ("small", "faint"), wrap=True))
-        self._nt_list = vbox(6)
-        self._nt_targets = None
-        c.append(self._nt_list)
-        self._nt_strips = {}            # dropdown text -> (device, zone, LED count, parts)
-        r = wrap_row(10)
-        self._nt_strip = Dropdown([], None, lambda _v: self._notify_which_items(), placeholder=_("No strips yet"))
-        self._nt_which = Dropdown([], None, lambda _v: self._notify_range_shown(), placeholder="")
-        self._nt_from = Spin(1, 9999, 1)
-        self._nt_to = Spin(1, 9999, 10)
-        self._nt_from.connect("value-changed", lambda *_a: self._notify_range_note())
-        self._nt_to.connect("value-changed", lambda *_a: self._notify_range_note())
-        self._nt_count = label("", ("small", "dim"))
-        self._nt_range = hbox(8, self._nt_from, label(_("to"), ("body", "dim")), self._nt_to, self._nt_count)
-        self._nt_range.set_visible(False)
-        r.append(hbox(10, self._nt_strip, self._nt_which))
-        r.append(self._nt_range)
-        r.append(hbox(6, button(_("Add"), "add", "tonal small", self._notify_add),
-                      button(_("Remove"), "remove", "tonal small", lambda: self._notify_add(remove=True))))
-        c.append(r)
-        r = wrap_row(10)
-        from iridia.ui.layout_notify import DIRECTION_NAMES, EFFECT_NAMES
+        self._nt_lbl = label("", ("small", "dim"), wrap=True)
+        c.append(self._nt_lbl)
+        p.append(c)
+
+        # 2: how it looks: the two choices that matter, the rest folded
+        c = card()
+        c.append(label(_("How it looks"), ("heading",)))
         self._nt["effect"] = Group(list(EFFECT_NAMES.items()), n.get("effect", "pulse"),
-                                   lambda v: self._notify_set(effect=v))
-        r.append(hbox(10, label(_("Effect"), ("body", "dim")), self._nt["effect"]))
-        c.append(r)
-        r = wrap_row(10)
-        self._nt["direction"] = Group(list(DIRECTION_NAMES.items()), n.get("direction", "ab"),
-                                      lambda v: self._notify_set(direction=v))
-        r.append(hbox(10, label(_("Direction"), ("body", "dim")), self._nt["direction"]))
-        c.append(r)
-        r = wrap_row(10)
-        from iridia.ui.layout_notify import MiniSlider
-        self._nt_band = MiniSlider(_("Band"), 1, 30, n.get("band", 3), 1, _("LEDs"),
-                                   lambda v: self._notify_set(band=int(v)))
-        self._nt_band.set_size_request(300, -1)
-        r.append(self._nt_band)
-        self._nt["repeat"] = Spin(1, 5, n.get("repeat", 1), lambda v: self._notify_set(repeat=int(v)))
-        r.append(hbox(10, label(_("Plays"), ("body", "dim")), self._nt["repeat"], label(_("times"), ("body", "dim"))))
-        self._nt["brightness"] = Spin(10, 100, n.get("brightness", 100), lambda v: self._notify_set(brightness=int(v)),
-                                      step=10)
-        r.append(hbox(10, label(_("Brightness"), ("body", "dim")), self._nt["brightness"],
-                      label("%", ("body", "dim"))))
-        self._nt_dur = MiniSlider(_("Length"), 0.5, 5, n.get("duration", 1.5), 0.1, "s",
-                                  lambda v: self._notify_set(duration=v))
-        self._nt_dur.set_size_request(300, -1)
-        r.append(self._nt_dur)
-        c.append(r)
-        r = wrap_row(10)
+                                   lambda v: (self._notify_set(effect=v), self._notify_moving_shown(v)))
+        c.append(hbox(10, label(_("Effect"), ("body", "dim")), self._nt["effect"]))
         self._nt["color"] = Group([("accent", _("Wallpaper")), ("app", _("One per app")), ("custom", _("Custom"))],
                                   n.get("color", "accent"), self._notify_colour)
-        r.append(hbox(10, label(_("Color"), ("body", "dim")), self._nt["color"]))
         self._nt_hex = Swatch(str(n.get("hex", "ffffff")), 32, on_click=self._notify_pick,
                               tooltip=_("Pick a colour"))
         self._nt_hex.set_visible(n.get("color") == "custom")
-        r.append(self._nt_hex)
-        c.append(r)
+        c.append(hbox(10, label(_("Colour"), ("body", "dim")), self._nt["color"], self._nt_hex))
+        self._nt["direction"] = Group(list(DIRECTION_NAMES.items()), n.get("direction", "ab"),
+                                      lambda v: self._notify_set(direction=v))
+        self._nt_band = MiniSlider(_("Band"), 1, 30, n.get("band", 3), 1, _("LEDs"),
+                                   lambda v: self._notify_set(band=int(v)))
+        self._nt_band.set_size_request(300, -1)
+        self._nt_dur = MiniSlider(_("Length"), 0.5, 5, n.get("duration", 1.5), 0.1, "s",
+                                  lambda v: self._notify_set(duration=v))
+        self._nt_dur.set_size_request(300, -1)
+        self._nt["repeat"] = Spin(1, 5, n.get("repeat", 1), lambda v: self._notify_set(repeat=int(v)))
+        self._nt["brightness"] = Spin(10, 100, n.get("brightness", 100), lambda v: self._notify_set(brightness=int(v)),
+                                      step=10)
+        # direction and band only matter to the effects that move
+        self._nt_moving = [hbox(10, label(_("Direction"), ("body", "dim")), self._nt["direction"]), self._nt_band]
+        self._nt_moving_effects = MOVING_EFFECTS
+        r1 = wrap_row(10)
+        r1.append(self._nt_band)
+        r1.append(self._nt_dur)
+        r2 = wrap_row(10)
+        r2.append(hbox(10, label(_("Plays"), ("body", "dim")), self._nt["repeat"], label(_("times"), ("body", "dim"))))
+        r2.append(hbox(10, label(_("Brightness"), ("body", "dim")), self._nt["brightness"],
+                       label("%", ("body", "dim"))))
+        c.append(fold(_("Fine-tune"), self._nt_moving[0], r1, r2))
+        self._notify_moving_shown(n.get("effect", "pulse"))
+        p.append(c)
+
+        # 3: which LEDs: a sentence per strip, the pickers folded
+        c = card()
+        emap = button(_("Edit on the map"), "polyline", "tonal small", self.open_notify_map)
+        emap.set_tooltip_text(_("Pick and paint the LEDs, and set the A and B points a moving flash runs between, "
+                                "on the Layout page"))
+        top = hbox(10, label(_("Which LEDs"), ("heading",)), emap)
+        top.get_first_child().set_hexpand(True)
+        c.append(top)
+        self._nt_strips = {}            # strip name -> (device, zone, LED count, parts)
+        self._nt_targets = None
+        self._nt_sum = label("", ("body",), wrap=True)
+        self._nt_sum.set_hexpand(True)
+        self._nt_clear = button(_("Clear"), "close", "text small",
+                                lambda: [self._notify_set(remove_zone=[d, z]) for d, z in self._nt_picked])
+        self._nt_picked = []
+        c.append(hbox(10, self._nt_sum, self._nt_clear))
+        self._nt_mapbox = vbox(0)
+        c.append(fold(_("Pick LEDs on the map"),
+                      label(_("Paint over LEDs to flash on them. Start on a lit one to take LEDs out. This is the "
+                              "room as set up on the Layout page."), ("small", "faint"), wrap=True),
+                      self._nt_mapbox))
+        p.append(c)
+
+        # 4: which apps; own looks and urgent folded
+        c = card()
+        c.append(label(_("Which apps"), ("heading",)))
+        self._nt["apps"] = Group([("all", _("Every app")), ("only", _("Only these")), ("except", _("All but these"))],
+                                 n.get("apps", "all"), lambda v: self._notify_set(apps=v))
+        c.append(self._nt["apps"])
+        self._nt_apps = wrap_row(6)
+        self._nt_seen = None
+        self._nt_apps_box = vbox(0, self._nt_apps)
+        c.append(self._nt_apps_box)
+        self._nt_apps_note = label(_("Apps show up here once they've sent a notification."), ("small", "faint"),
+                                   wrap=True)
+        c.append(self._nt_apps_note)
         row, self._nt["urgent_red"] = switch_row(_("Urgent notifications flash red"), bool(n.get("urgent_red", True)),
                                                  lambda v: self._notify_set(urgent_red=v))
-        c.append(row)
         urg = {"same": _("The same effect")}
         urg.update(EFFECT_NAMES)
         self._nt_urg_names = urg
         self._nt_urg = Dropdown(list(urg.values()), urg.get(n.get("urgent_effect", "same"), urg["same"]),
                                 lambda v: self._notify_set(urgent_effect=next(k for k, t in urg.items() if t == v)))
-        c.append(hbox(10, label(_("Urgent ones use"), ("body", "dim")), self._nt_urg))
-        c.append(label(_("Apps with their own look"), ("body",)))
         self._nt_rules = vbox(6)
         self._nt_rules_now = None
-        c.append(self._nt_rules)
         r = wrap_row(10)
         self._nt_rule_app = Dropdown([], None, placeholder=_("No apps yet"))
         self._nt_rule_eff = Dropdown([_("Default effect")] + list(EFFECT_NAMES.values()), _("Default effect"))
@@ -1851,37 +1917,38 @@ class IridiaWindow(Gtk.ApplicationWindow):
         r.append(hbox(10, self._nt_rule_app, self._nt_rule_eff))
         r.append(hbox(10, self._nt_rule_col, self._nt_rule_swatch))
         r.append(button(_("Add"), "add", "tonal small", self._notify_add_rule))
-        c.append(r)
-        self._nt["apps"] = Group([("all", _("Every app")), ("only", _("Only these")), ("except", _("All but these"))],
-                                 n.get("apps", "all"), lambda v: self._notify_set(apps=v))
-        c.append(hbox(10, label(_("From"), ("body", "dim")), self._nt["apps"]))
-        self._nt_apps = wrap_row(6)
-        self._nt_seen = None
-        self._nt_apps_box = vbox(0, self._nt_apps)
-        c.append(self._nt_apps_box)
-        self._nt_apps_note = label(_("Apps show up here once they've sent a notification."), ("small", "faint"),
-                                   wrap=True)
-        c.append(self._nt_apps_note)
+        c.append(fold(_("Urgent ones and apps with their own look"), row,
+                      hbox(10, label(_("Urgent ones use"), ("body", "dim")), self._nt_urg),
+                      label(_("Apps with their own look"), ("body",)), self._nt_rules, r))
+        p.append(c)
+
+        # 5: when not to flash
+        c = card()
+        c.append(label(_("When not to flash"), ("heading",)))
         row, self._nt["dnd"] = switch_row(_("Not while Do Not Disturb is on"), bool(n.get("dnd", True)),
                                           lambda v: self._notify_set(dnd=v))
         c.append(row)
         row, self._nt["night_quiet"] = switch_row(_("Not during night mode"), bool(n.get("night_quiet", False)),
                                                   lambda v: self._notify_set(night_quiet=v))
         c.append(row)
-        r = hbox(10)
-        self._nt_lbl = label("", ("small", "dim"), wrap=True)
-        self._nt_lbl.set_hexpand(True)
-        r.append(self._nt_lbl)
-        c.append(r)
         p.append(c)
 
+    def _notify_moving_shown(self, effect):
+        """Direction and band are for the effects that run along the strip."""
+        for w in self._nt_moving:
+            w.set_visible(effect in self._nt_moving_effects)
+
     def _notify_set(self, **kw):
-        self.bg(lambda: self.client.notify(**kw), self._notify_done)
+        # one worker, in order: painting several runs of LEDs sends several edits, each building on the one before
+        def run():
+            GLib.idle_add(self._notify_done, self.client.notify(**kw))      # it returns False: runs once
+        serial.send(run)
 
     def _notify_done(self, r):
         if not r.get("ok"):
             self.toast(r.get("error") or _("Couldn't save"))
         self._apply_notify(r.get("notify"), None)
+        return False
 
     def _notify_colour(self, v):
         """Custom opens the colour picker at once (the colour wheel and sliders used everywhere else)."""
@@ -1914,54 +1981,6 @@ class IridiaWindow(Gtk.ApplicationWindow):
                 self.toast(_("Pick some LEDs first."))
         self.bg(lambda: self.client.notify(test=True), done)
 
-    def _notify_which_items(self):
-        info = self._nt_strips.get(self._nt_strip.value())
-        items = [_("All of it")]
-        if info:
-            items += [_("Part {n}").format(n=k + 1) for k in range(info[3] if info[3] > 1 else 0)]
-            n = max(1, info[2])
-            self._nt_from.set_range(1, n)
-            self._nt_to.set_range(1, n)
-            if self._nt_to.get_value() < self._nt_from.get_value():
-                self._nt_to.set_value(n)
-        items.append(_("Some LEDs"))
-        self._nt_which.set_items(items, self._nt_which.value() if self._nt_which.value() in items else items[0])
-        self._notify_range_shown()
-
-    def _notify_range_shown(self):
-        self._nt_range.set_visible(self._nt_which.value() == _("Some LEDs"))
-        self._notify_range_note()
-
-    def _notify_range_note(self):
-        """How many LEDs the strip has and where its middle is, next to the range."""
-        info = self._nt_strips.get(self._nt_strip.value())
-        n = info[2] if info else 0
-        if n < 1:
-            self._nt_count.set_label("")
-            return
-        mid = str((n + 1) // 2) if n % 2 else f"{n // 2}–{n // 2 + 1}"
-        a, b = sorted((int(self._nt_from.get_value()), int(self._nt_to.get_value())))
-        self._nt_count.set_label(_("{picked} of {count} LEDs · middle {mid}").format(
-            picked=b - a + 1, count=n, mid=mid))
-
-    def _notify_add(self, remove=False):
-        """Add the LEDs picked in the row (a whole strip, a part or some LEDs), or take them out."""
-        info = self._nt_strips.get(self._nt_strip.value())
-        if not info:
-            return
-        t = {"device": info[0], "zone": info[1]}
-        which = self._nt_which.value() or ""
-        if which == _("Some LEDs"):
-            t["start"], t["end"] = int(self._nt_from.get_value()), int(self._nt_to.get_value())
-        elif which != _("All of it"):
-            items = [_("Part {n}").format(n=k + 1) for k in range(info[3])]
-            if which in items:
-                t["part"] = items.index(which)
-        if remove:
-            self._notify_set(remove_leds=t)
-        else:
-            self._notify_set(add_target=t)
-
     def _notify_strip_name(self, t) -> str:
         for text, info in self._nt_strips.items():
             if (info[0], info[1]) == (t.get("device"), t.get("zone", "")):
@@ -1971,26 +1990,28 @@ class IridiaWindow(Gtk.ApplicationWindow):
     def _apply_notify(self, n, devices):
         if not n or not hasattr(self, "_nt_lbl"):
             return
+        if devices is None:
+            devices = getattr(self, "_nt_devs", None)          # a reply to an edit has no device list: use the last one
+        else:
+            self._nt_devs = devices
         if devices is not None:
             strips, names = {}, []
             for dev, cfg in sorted(devices.items()):
-                if not isinstance(cfg, dict) or not cfg.get("enabled", True):
+                if not isinstance(cfg, dict) or not cfg.get("enabled", True) or cfg.get("ignored"):
                     continue                      # switched-off devices and strips aren't offered
                 zones = cfg.get("zones")
                 items = list(zones.items()) if isinstance(zones, dict) and zones else [("", cfg)]
                 for zn, zc in items:
-                    if isinstance(zc, dict) and zc.get("enabled", True) and not zc.get("hidden"):
+                    # a flash can only reach what Iridia controls: not strips left alone or set to "only when changed"
+                    ours = not any(x.get(k) for x in (cfg, zc) if isinstance(x, dict) for k in ("hands_off", "on_demand"))
+                    if isinstance(zc, dict) and zc.get("enabled", True) and not zc.get("hidden") and ours:
                         names.append((zc.get("display_name") or zn or dev, dev, zn, zc))
             dup = {x[0] for x in names if [y[0] for y in names].count(x[0]) > 1}
             for name, dev, zn, zc in names:
                 text = f"{dev} / {name}" if name in dup else name
                 count = int(zc.get("led_count") or 0) or self._hw_sizes.get((dev, zn), 0)
                 strips[text] = (dev, zn, count, len(zc.get("sections") or []))
-            if strips != self._nt_strips:
-                self._nt_strips = strips
-                cur = self._nt_strip.value()
-                self._nt_strip.set_items(list(strips), cur if cur in strips else (next(iter(strips), None)))
-                self._notify_which_items()
+            self._nt_strips = strips
         for k, w in self._nt.items():
             if isinstance(w, Group):
                 w.set_active(n.get(k))
@@ -2003,29 +2024,56 @@ class IridiaWindow(Gtk.ApplicationWindow):
         self._nt_urg.set_value(self._nt_urg_names.get(n.get("urgent_effect", "same")))
         self._nt_band.set_quiet(n.get("band", 3))
         self._nt_dur.set_quiet(n.get("duration", 1.5))
+        self._notify_moving_shown(n.get("effect", "pulse"))
         targets = n.get("targets") or []
-        if targets != self._nt_targets:
-            self._nt_targets = targets
-            widgets.clear(self._nt_list)
-            by_strip = {}
+        try:
+            lay_stamp = os.stat(layout_mod.PATH).st_mtime
+        except OSError:
+            lay_stamp = 0
+        sig = (targets, tuple((k, v[2]) for k, v in self._nt_strips.items()), lay_stamp)
+        if sig != self._nt_targets:
+            self._nt_targets = sig
+            layout = Layout()
+            picked = {}
             for t in targets:
-                by_strip.setdefault((t["device"], t.get("zone", "")), []).append(t)
-            for (dev, zn), ts in by_strip.items():
-                parts = []
-                for t in ts:
-                    if "part" in t:
-                        parts.append(_("part {n}").format(n=t["part"] + 1))
-                    elif "start" in t:
-                        parts.append(str(t["start"]) if t["start"] == t["end"] else f"{t['start']}–{t['end']}")
-                    else:
-                        parts.append(_("all of it"))
-                txt = label(f"{self._notify_strip_name(ts[0])}: " + ", ".join(parts), ("body",), wrap=True)
-                txt.set_hexpand(True)
-                rm = button(None, "close", "flat small", lambda d=dev, z=zn: self._notify_set(remove_zone=[d, z]),
-                            tooltip=_("Remove"))
-                self._nt_list.append(hbox(10, txt, rm))
-            if not targets:
-                self._nt_list.append(label(_("None yet: pick a strip and press Add."), ("small", "faint")))
+                picked.setdefault((t["device"], t.get("zone", "")), []).append(t)
+            drawn, said, unplaced, self._nt_picked = [], [], [], []
+            for name_, (dev, zn, size, _parts) in self._nt_strips.items():
+                zc = ((devices or {}).get(dev) or {}).get("zones", {}).get(zn) if zn else (devices or {}).get(dev)
+                zc = zc if isinstance(zc, dict) else {}
+                size = size or int(zc.get("led_count") or 0)
+                if size < 1:
+                    continue
+                secs = zone_sections.clean(zc.get("sections"), size)
+                ts = picked.get((dev, zn), [])
+                runs = [r for r in (notifyflash.target_range(t, size, secs, zone_sections.spans) for t in ts) if r]
+                lit = {i for a_, b_ in runs for i in range(a_, b_)}
+                if lit:
+                    said.append(f"{name_} ({len(lit)} of {size})")
+                    self._nt_picked.append((dev, zn))
+                mine = [x for x in layout.strips if x["zone"] == f"{dev}|{zn}"]
+                for x in [x for x in mine if not x.get("hidden")]:
+                    gone = layout_mod.hidden_path(x, size)         # sections left out of the drawing
+                    drawn.append(((dev, zn), layout_mod.led_points(x, size),
+                                  [gone[layout_mod.path_at_led(x, size, i)] for i in range(size)], lit))
+                if not mine:                                       # not on the Layout page yet: a row below the room
+                    unplaced.append(((dev, zn), size, lit))
+            if unplaced:
+                low = max((p_[1] for d_ in drawn for p_ in d_[1]), default=0) + 60
+                x0 = min((p_[0] for d_ in drawn for p_ in d_[1]), default=0)
+                for k_, (key, size, lit) in enumerate(unplaced):
+                    row = [(x0 + i * layout_mod.DEFAULT_SPACING, low + 30 * k_) for i in range(size)]
+                    drawn.append((key, row, [False] * size, lit))
+            self._nt_sum.set_label(_("Flashing on: {strips}.").format(strips=", ".join(said)) if said else
+                                   _("No LEDs picked yet. Open the map below and paint some."))
+            self._nt_clear.set_visible(bool(said) or bool(targets))      # saved LEDs on hidden strips can still be cleared
+            widgets.clear(self._nt_mapbox)
+            if drawn:
+                self._nt_mapbox.append(widgets.LedMap(drawn, lambda k, add, a_, b_: self._notify_set(**{
+                    ("add_target" if add else "remove_leds"):
+                        {"device": k[0], "zone": k[1], "start": a_, "end": b_}})))
+            else:
+                self._nt_mapbox.append(label(_("No strips on the Layout page yet."), ("small", "faint")))
         rules = n.get("rules") or []
         apps = sorted(set(n.get("seen") or []) | {r["app"] for r in rules}, key=str.lower)
         self._nt_rule_app.set_items(apps, self._nt_rule_app.value() if self._nt_rule_app.value() in apps else
@@ -2870,6 +2918,7 @@ class IridiaWindow(Gtk.ApplicationWindow):
             self._sync_devices(devices, colors, custom)
         self._apply_hw(st.get("devices") or [])
         self._net_card.update(st.get("netlights"))
+        self._canvas_indicator(st)
         self._apply_ddc(st)
         self._sync_animation_settings(st)
         for k, info in (st.get("strip_info") or {}).items():
@@ -2878,8 +2927,11 @@ class IridiaWindow(Gtk.ApplicationWindow):
                 c.set_strip_info(info)
         self._mark_notify_leds(st.get("notify") or {})
         self._layout_tab.update_status(st)
+        if getattr(self, "_canvas_editor", None) is not None:
+            self._canvas_editor.update_status(st)
         self._keybinds.update_status(st)
         self._scenes.update_status(st)
+        self._canvas.update_status(st)
         self.favorites.update_status(st)
         favs = {t.get("key") for t in st.get("favorites") or [] if t.get("type") == "device"}
         for k, c in self._zone_cards.items():

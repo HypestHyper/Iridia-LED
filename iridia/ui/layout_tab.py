@@ -36,6 +36,7 @@ TOOLS = (("arrange", _("Arrange"), "open_with"), ("find", _("Find LEDs: light on
 
 
 PAINT_TOOLS = ("paint", "fill", "gradient")
+STRETCH_GAP = 16                    # how far past a section's last LED its stretch square sits (screen pixels)
 
 
 def _mix(c1, c2, t):
@@ -45,10 +46,17 @@ def _mix(c1, c2, t):
 
 
 class LayoutTab(NotifyLayer, Gtk.Box):
-    def __init__(self, app):
+    def __init__(self, app, path: str | None = None, tools=None, on_saved=None):
+        """path: another layout file (the canvas's own copies); tools: the keys of the tools to offer;
+        on_saved: called after the file is written."""
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.app = app
-        self.layout = Layout()
+        self.layout = Layout(path) if path else Layout()
+        self._tool_defs = tuple(t for t in TOOLS if tools is None or t[0] in tools)
+        self._on_saved = on_saved
+        self.canvas_colors: dict = {}       # zone key -> colours the canvas gives its LEDs now (None: not its own)
+        self.backdrop = None                # callable(cr, zoom, pan x, pan y): drawn under the strips
+        self._plain = tools is not None
         self.patterns = PatternGenerator()
         self.status: dict = {}
         self._cfg: dict[str, dict] = {}
@@ -107,6 +115,8 @@ class LayoutTab(NotifyLayer, Gtk.Box):
         self.cv = Gtk.DrawingArea(hexpand=True, vexpand=True)
         themed(self.cv)
         self.cv.set_draw_func(self._draw)
+        self._framed = False
+        self.cv.connect("map", lambda *_a: GLib.idle_add(self._first_fit))
         frame.append(self.cv)
         overlay.set_child(frame)
 
@@ -115,8 +125,8 @@ class LayoutTab(NotifyLayer, Gtk.Box):
         bar.set_halign(Gtk.Align.CENTER)
         bar.set_valign(Gtk.Align.END)
         bar.set_margin_bottom(16)
-        self._tools = Group([(k, "", ico) for k, _t, ico in TOOLS], "arrange", self._set_tool)
-        for k, t, _ico in TOOLS:
+        self._tools = Group([(k, "", ico) for k, _t, ico in self._tool_defs], "arrange", self._set_tool)
+        for k, t, _ico in self._tool_defs:
             self._tools.buttons[k].set_tooltip_text(t)
         bar.append(self._tools)
         self._wells = {}
@@ -177,6 +187,11 @@ class LayoutTab(NotifyLayer, Gtk.Box):
         self._build_panel()
 
     # ============================================================ status
+    def set_canvas_colors(self, live, _dots=None, _room=None):
+        self.canvas_colors = live or {}
+        if self._visible:
+            self.cv.queue_draw()
+
     def set_visible_tab(self, on: bool):
         self._visible = on
         if not on:
@@ -298,7 +313,10 @@ class LayoutTab(NotifyLayer, Gtk.Box):
         base = self.patterns.generate(cfg.get("pattern", "solid"), colors, n, params=cfg.get("pattern_params") or {})
         anim = fx.live_animation(self.status, key, cfg) if overrides else None
         if anim is not None:
-            return self._layout_frame(key, anim, colors, base, n)
+            base = self._layout_frame(key, anim, colors, base, n)
+        live = self.canvas_colors.get(key) if overrides else None
+        if live:                                          # the canvas lights this strip: show what it sends
+            return [f"{c[0]:02x}{c[1]:02x}{c[2]:02x}" if c is not None else base[i] for i, c in enumerate(live[:n])] + base[len(live):]
         return base
 
     def _name(self, key: str) -> str:
@@ -361,6 +379,8 @@ class LayoutTab(NotifyLayer, Gtk.Box):
             cr.line_to(w, int(y) + 0.5)
             y += step
         cr.stroke()
+        if self.backdrop:                                     # the canvas's patterns, playing under the strips
+            self.backdrop(cr, z, px, py)
         strips = self._strips()
         for s in strips:
             if s["id"] != self._sel:
@@ -567,6 +587,36 @@ class LayoutTab(NotifyLayer, Gtk.Box):
                 if active:
                     self._text(cr, kx + 17, ky + 4, f"{int(round(seg['angle'])) % 360}°", "PRIMARY", 12,
                                bold=True)
+        if self._plain and self.tool == "arrange" and not self._strip_locked(s):
+            for i, seg in enumerate(segs):             # a square past the end of each section: drag it to stretch
+                end = self._section_end(segs, i, n)
+                if seg.get("hide") or end is None:
+                    continue
+                a = math.radians(seg["angle"])
+                kx, ky = spts[end][0] + math.cos(a) * STRETCH_GAP, spts[end][1] + math.sin(a) * STRETCH_GAP
+                active = bool(self._drag and self._drag.get("kind") == "stretch" and self._drag.get("i") == i
+                              and self._drag.get("sid") == s["id"])
+                cr.save()
+                cr.translate(kx, ky)
+                cr.rotate(a)
+                cr.rectangle(-7, -7, 14, 14)
+                cr.set_source_rgb(*rgb("PRIMARY" if active else "SURFACE_CONTAINER_HIGHEST"))
+                cr.fill_preserve()
+                cr.set_source_rgb(*rgb("PRIMARY"))
+                cr.set_line_width(2)
+                cr.stroke()
+                cr.set_source_rgb(*rgb("ON_PRIMARY" if active else "PRIMARY"))
+                cr.set_line_width(1.8)
+                cr.move_to(-3.5, 0)
+                cr.line_to(3.5, 0)
+                cr.move_to(1, -2.5)
+                cr.line_to(3.5, 0)
+                cr.line_to(1, 2.5)
+                cr.stroke()
+                cr.restore()
+                self._handles.append(("stretch", s["id"], i, kx, ky, 12))
+                if active:
+                    self._text(cr, kx + 14, ky - 10, f"{seg['spacing']:.1f} mm", "PRIMARY", 12, bold=True)
         cfg = self._cfg.get(s["zone"]) or {}
         pat = PatternGenerator.normalize(cfg.get("pattern", "solid"))
         stops = self._stops(cfg)
@@ -589,6 +639,13 @@ class LayoutTab(NotifyLayer, Gtk.Box):
                     cr.stroke()
                     if j == 0:
                         self._handles.append(("stop", s["id"], k, x, y, 11))
+
+    @staticmethod
+    def _section_end(segs, i, n):
+        """The path index of a section's last LED, or None when it has none."""
+        end = min((segs[i + 1]["start"] - 1) if i + 1 < len(segs) else n - 1, n - 1)
+        first = 0 if i == 0 else (segs[i]["start"] if segs[i].get("jump") else segs[i]["start"] - 1)    # what it stretches from
+        return end if end > first else None
 
     @staticmethod
     def _pivot(spts, seg, i):
@@ -761,6 +818,19 @@ class LayoutTab(NotifyLayer, Gtk.Box):
             if self._snap and not (state & Gdk.ModifierType.SHIFT_MASK):
                 ang = round(ang / 15) * 15
             self.layout.rotate_from(s, i, ang - seg["angle"])
+        elif kind == "stretch":                            # LED spacing of one section: its end follows the pointer
+            i = dr["i"]
+            segs = s["segments"]
+            end = self._section_end(segs, i, n) if i < len(segs) else None
+            if end is None:
+                return
+            seg = segs[i]
+            pts = path_points(s, n)
+            a = 0 if i == 0 else (seg["start"] if seg.get("jump") else seg["start"] - 1)
+            wx, wy = self.s2w(x, y)
+            ang = math.radians(seg["angle"])
+            reach = (wx - pts[a][0]) * math.cos(ang) + (wy - pts[a][1]) * math.sin(ang) - STRETCH_GAP / self.layout.view["zoom"]
+            seg["spacing"] = round(max(2.0, min(200.0, reach / (end - a))), 2)
         elif kind == "stop":
             cfg = self._cfg.get(s["zone"]) or {}
             pts = [self.w2s(px_, py_) for px_, py_ in path_points(s, n)]
@@ -793,7 +863,7 @@ class LayoutTab(NotifyLayer, Gtk.Box):
         dr, self._drag = self._drag, None
         if not dr:
             return
-        if dr["kind"] in ("move", "turn", "pan", "piece"):
+        if dr["kind"] in ("move", "turn", "pan", "piece", "stretch"):
             self._schedule_save()
             self._refresh_panel_values()
         elif dr["kind"] == "stop" and dr.get("stops"):
@@ -829,7 +899,22 @@ class LayoutTab(NotifyLayer, Gtk.Box):
     def _zoom_by(self, factor):
         self._zoom_at(self.cv.get_width() / 2, self.cv.get_height() / 2, factor)
 
-    def _fit(self):
+    def _first_fit(self):
+        """The first time it's shown: if part of the room is off the canvas (a view saved for a bigger window), show
+        everything. A view that already fits is yours and stays."""
+        if self._framed or self.cv.get_width() < 50:
+            return False
+        self._framed = True
+        w, h = self.cv.get_width(), self.cv.get_height()
+        for s in self._strips():
+            for p in path_points(s, self._count(s["zone"])):
+                x, y = self.w2s(*p)
+                if not (0 <= x <= w and 0 <= y <= h):
+                    self._fit(save=False)
+                    return False
+        return False
+
+    def _fit(self, save=True):
         pts = []
         for s in self._strips():
             pts += path_points(s, self._count(s["zone"]))
@@ -842,7 +927,8 @@ class LayoutTab(NotifyLayer, Gtk.Box):
         self.layout.view = {"zoom": z, "pan": [40 - min(xs) * z + (w - bw * z) / 2,
                                                50 - min(ys) * z + (h - bh * z) / 2]}
         self.cv.queue_draw()
-        self._schedule_save()
+        if save:
+            self._schedule_save()
 
     # ========================================================== painting
     def _set_local(self, key, **fields):
@@ -970,7 +1056,8 @@ class LayoutTab(NotifyLayer, Gtk.Box):
                  _("Drag a strip to move it. Select it, then turn a section with its round knob: behind LED 1 for "
                    "the whole strip, outside each corner for a bend (it snaps to 15°, "
                    "hold Shift for free angles). Right-click a LED to add a bend there. Scroll to zoom, drag the "
-                   "background to pan."))
+                   "background to pan.") + (_(" The square at the end of each section stretches it: the LEDs spread "
+                                             "out or come closer (this copy of the layout only).") if self._plain else ""))
         elif self.tool == "find":
             t = _("Find LEDs: click a LED (or drag along a strip) and only that LED lights up on your real strip, "
                   "so you can see where corners and bends are. Right-click it to add a bend there.")
@@ -1209,28 +1296,29 @@ class LayoutTab(NotifyLayer, Gtk.Box):
                                                                                      d, z, c))))
         p.append(row)
 
-        cfg = self._cfg.get(key) or {}
-        pat = PatternGenerator.normalize(cfg.get("pattern", "solid"))
-        p.append(label(_("Pattern"), ("small", "dim")))
-        dd = Dropdown([PATTERN_NAMES[x] for x in PatternGenerator.PATTERNS], PATTERN_NAMES.get(pat),
-                      lambda v: self._set_pattern(key, PATTERN_KEYS.get(v, "solid")))
-        dd.set_halign(Gtk.Align.START)
-        p.append(dd)
-        self._pv["pattern"] = pat
-        anim = cfg.get("animation")
-        self._pv["anim"] = bool(anim)
-        if anim:
-            p.append(label(_("Animated: {effect}. Picking a pattern here, or painting, makes it static again.").format(
-                effect=fx.EFFECT_NAMES.get(anim.get("effect"), anim.get("effect"))), ("tiny", "accent"), wrap=True))
-        if pat != "paint":
-            picker = SwatchPicker(list(self.status.get("extracted_colors") or []), list(cfg.get("pattern_colors", [0])),
-                                  lambda entries, k=key: self._set_colors(k, entries),
-                                  custom=list(self.status.get("custom_colors") or []), size=30, hint=False,
-                                  max_select=1 if pat == "solid" else 8)
-            p.append(picker)
-        else:
-            p.append(label(_("Painted: use the Paint, Erase, Fill and Gradient tools below."), ("tiny", "faint"),
-                           wrap=True))
+        if not self._plain:                 # the canvas's editor only moves strips, it doesn't recolour zones
+            cfg = self._cfg.get(key) or {}
+            pat = PatternGenerator.normalize(cfg.get("pattern", "solid"))
+            p.append(label(_("Pattern"), ("small", "dim")))
+            dd = Dropdown([PATTERN_NAMES[x] for x in PatternGenerator.PATTERNS], PATTERN_NAMES.get(pat),
+                          lambda v: self._set_pattern(key, PATTERN_KEYS.get(v, "solid")))
+            dd.set_halign(Gtk.Align.START)
+            p.append(dd)
+            self._pv["pattern"] = pat
+            anim = cfg.get("animation")
+            self._pv["anim"] = bool(anim)
+            if anim:
+                p.append(label(_("Animated: {effect}. Picking a pattern here, or painting, makes it static again.").format(
+                    effect=fx.EFFECT_NAMES.get(anim.get("effect"), anim.get("effect"))), ("tiny", "accent"), wrap=True))
+            if pat != "paint":
+                picker = SwatchPicker(list(self.status.get("extracted_colors") or []), list(cfg.get("pattern_colors", [0])),
+                                      lambda entries, k=key: self._set_colors(k, entries),
+                                      custom=list(self.status.get("custom_colors") or []), size=30, hint=False,
+                                      max_select=1 if pat == "solid" else 8)
+                p.append(picker)
+            else:
+                p.append(label(_("Painted: use the Paint, Erase, Fill and Gradient tools below."), ("tiny", "faint"),
+                               wrap=True))
 
         p.append(divider())
         locked = self._strip_locked(s)
@@ -1347,8 +1435,8 @@ class LayoutTab(NotifyLayer, Gtk.Box):
                 w.set_quiet(round(self.layout.gap(s, int(key_[3:]))))   # a dragged piece stretches its wire
         self._pv["count"].set_label(ngettext('{n} LED', '{n} LEDs', self._count(s['zone'])).format(n=self._count(s['zone'])))
         cfg = self._cfg.get(s["zone"]) or {}
-        if self._pv.get("pattern") != PatternGenerator.normalize(cfg.get("pattern", "solid")) \
-                or self._pv.get("anim") != bool(cfg.get("animation")):
+        if not self._plain and (self._pv.get("pattern") != PatternGenerator.normalize(cfg.get("pattern", "solid"))
+                                or self._pv.get("anim") != bool(cfg.get("animation"))):
             self._build_panel()
 
     def _lpp(self, key) -> int:
@@ -1471,6 +1559,8 @@ class LayoutTab(NotifyLayer, Gtk.Box):
             self.layout.save()
         except OSError:
             pass
+        if self._on_saved:
+            self._on_saved()
         return False
 
     def reload(self):

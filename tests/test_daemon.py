@@ -5,10 +5,12 @@ or change your real settings, and nothing talks to hardware.
 """
 import json
 import os
+import subprocess
 import time
 
 import pytest
 
+from iridia import canvas
 from iridia import daemon as daemon_mod
 from iridia.daemon import clean_zone_cfg, pack_rgbw, reorder
 
@@ -254,7 +256,15 @@ def test_monitor_brightness_with_range_and_invert(d):
     d.config.set(("devices", "Strip", "brightness_range"), [20, 60])
     d._current_brightness = 50
     zcfg = clean_zone_cfg(d.config.get(("devices", "Strip")))
+    assert d._zone_brightness_raw(zcfg) == 50           # in between: the monitor's own level
+    d._current_brightness = 10
+    assert d._zone_brightness_raw(zcfg) == 20           # below the floor stops at it
+    d._current_brightness = 90
+    assert d._zone_brightness_raw(zcfg) == 60           # above the ceiling stops at it
+    zcfg["range_remap"] = True                           # or stretch 0-100 across the range
+    d._current_brightness = 50
     assert d._zone_brightness_raw(zcfg) == 40
+    zcfg["range_remap"] = False
     zcfg["invert_brightness"] = True
     d._current_brightness = 100
     assert d._zone_brightness_raw(zcfg) == 20
@@ -1424,22 +1434,22 @@ def _swarm_zones(n=12, **extra):
     return {f"Zone 0x{i:04X}": dict({"enabled": True, "led_count": 1}, **extra) for i in range(n)}
 
 
-def test_a_new_device_listing_many_one_led_zones_is_added_off_and_hidden(d):
+def test_a_new_device_listing_many_one_led_zones_is_added_off_and_ignored(d):
     names = list(_swarm_zones())
     d.openrgb.real = {"Mouse": names}
     d.openrgb.sizes = {("Mouse", z): 1 for z in names}
     d._autoadd_devices()
     cfg = d.config.get(("devices", "Mouse"))
-    assert cfg["enabled"] is False and len(cfg["zones"]) == 12 and cfg["swarm_checked"]
-    assert all(zc["hidden"] for zc in cfg["zones"].values())
+    assert cfg["enabled"] is False and len(cfg["zones"]) == 12 and cfg["swarm_ignored"] and cfg["ignored"]
+    assert all(zc["hidden"] and zc["hands_off"] for zc in cfg["zones"].values())
 
 
-def test_a_device_already_set_up_as_many_one_led_zones_is_switched_off_once(d):
+def test_a_device_already_set_up_as_many_one_led_zones_is_ignored_once(d):
     d.config.set("devices", {"Mouse": {"enabled": True, "zones": _swarm_zones()},
                              "Strips": {"enabled": True, "zones": _swarm_zones(3, led_count=30)}})
     d._migrate_swarms()
     mouse = d.config.get(("devices", "Mouse"))
-    assert mouse["enabled"] is False and all(zc["hidden"] for zc in mouse["zones"].values())
+    assert mouse["enabled"] is False and mouse["ignored"] and all(zc["hidden"] for zc in mouse["zones"].values())
     assert d.config.get(("devices", "Strips"))["enabled"] is True
     d.config.set(("devices", "Mouse", "enabled"), True)         # switched back on from the Devices tab
     d._migrate_swarms()
@@ -1555,3 +1565,288 @@ def test_ignoring_a_device_leaves_it_alone_and_not_missing(d):
     board = d.config.get(("devices", "Board"))
     assert "ignored" not in board and "hands_off" not in board["zones"]["A"]
     assert not d._cmd_set_device_ignored({"device": "Nope", "ignored": True})["ok"]
+
+
+def _halves(tmp_path):
+    """A clip with the left half red and the right half blue."""
+    clip = tmp_path / "halves.mp4"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "nullsrc=s=64x36:d=1:r=20,geq=r='if(lt(X,32),255,0)':g=0:b='if(lt(X,32),0,255)'",
+                    "-pix_fmt", "yuv420p", str(clip)], check=True)
+    return str(clip)
+
+
+def _import(d, path, **kw):
+    assert _cmd(d, "canvas_import", path=path, **kw)["ok"]
+    end = time.time() + 30
+    while d._canvas_import is not None and not d._canvas_import["error"] and time.time() < end:
+        time.sleep(0.05)
+    assert d._canvas_import is None, d._canvas_import
+    return _cmd(d, "status")["canvas"]
+
+
+def _room(d, monkeypatch):
+    d.config.set(("devices", "Strip", "led_count"), 8)
+    pts = [[x * 10.0 + 5, 5.0] for x in range(8)]
+    monkeypatch.setattr(d, "_canvas_points", lambda key, n: (pts, 10.0) if key == "Strip|" else None)
+    monkeypatch.setattr(d, "_canvas_box", lambda: (0.0, 0.0, 80.0, 10.0))
+
+
+def _wait_loaded(d):
+    end = time.time() + 10
+    while not d.canvas.sync(d._canvas_cfg()) and time.time() < end:
+        time.sleep(0.05)
+
+
+@pytest.mark.skipif(not canvas.available(), reason="needs ffmpeg")
+def test_a_clip_imported_into_the_canvas_plays_over_the_strip(d, monkeypatch, tmp_path):
+    monkeypatch.setattr(canvas, "LIB_DIR", str(tmp_path / "lib"))
+    _room(d, monkeypatch)
+    try:
+        st = _import(d, _halves(tmp_path))
+        assert st["enabled"] and len(st["library"]) == 1 and len(st["layers"]) == 1
+        assert st["library"][0]["file"].endswith(".gif")
+        lid = st["layers"][0]["id"]
+        _cmd(d, "canvas_layer", action="update", id=lid, fields={"w": 1.0, "x": 0.5, "y": 0.5})
+        _wait_loaded(d)
+        job = _jobs(d)["Strip|"]
+        assert job.frame(0.0)[-1][2] < 150            # it fades in from the strip's own look, not instantly
+        time.sleep(daemon_mod.CANVAS_FADE_IN + 0.1)
+        fr = job.frame(0.0)
+        assert fr[0][0] > 150 and fr[0][2] < 60 and fr[-1][2] > 150 and fr[-1][0] < 60   # red to blue
+        assert _cmd(d, "canvas_frame")["layers"][0]["size"] == [64, 36]
+        # ignoring the monitor's brightness is a switch
+        assert _cmd(d, "set_canvas", follow_brightness=False)["ok"]
+        # a layer for other strips leaves this one alone
+        _cmd(d, "canvas_layer", action="update", id=lid, fields={"strips": ["Hub v1.0|A"]})
+        d._refresh_animations(True)
+        assert "Strip|" not in {j.key for _w, js in d._animator._jobs.values() for j in js}
+        # deleting the clip takes its layer off the canvas
+        assert _cmd(d, "canvas_delete", id=st["library"][0]["id"])["ok"]
+        assert _cmd(d, "status")["canvas"]["layers"] == [] and _cmd(d, "status")["canvas"]["library"] == []
+    finally:
+        d._shutdown()
+
+
+def test_canvas_layers_can_be_locked_and_are_checked(d, monkeypatch, tmp_path):
+    monkeypatch.setattr(canvas, "LIB_DIR", str(tmp_path / "lib"))
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "library.json").write_text('{"items": [{"id": "c1", "name": "x", "file": "c1.gif"}]}')
+    assert not _cmd(d, "canvas_layer", action="add", item="nope")["ok"]
+    assert not _cmd(d, "set_canvas", locked="yes")["ok"]
+    assert not _cmd(d, "canvas_layer", action="spin")["ok"]
+    assert _cmd(d, "canvas_layer", action="add", item="c1")["ok"]
+    cv = _cmd(d, "status")["canvas"]
+    lid = cv["layers"][0]["id"]
+    assert _cmd(d, "canvas_layer", action="update", id=lid, fields={"x": 0.2, "locked": True})["ok"]
+    r = _cmd(d, "canvas_layer", action="update", id=lid, fields={"x": 0.9})
+    assert not r["ok"] and "locked" in r["error"]
+    assert _cmd(d, "canvas_layer", action="update", id=lid, fields={"hue": 30})["ok"]     # tuning isn't moving
+    assert _cmd(d, "canvas_layer", action="update", id=lid, fields={"locked": False, "x": 0.9})["ok"]
+    _cmd(d, "set_canvas", locked=True)
+    assert not _cmd(d, "canvas_layer", action="update", id=lid, fields={"w": 2.0})["ok"]
+    _cmd(d, "canvas_layer", action="add", item="c1")
+    ids = [x["id"] for x in _cmd(d, "status")["canvas"]["layers"]]
+    _cmd(d, "canvas_layer", action="raise", id=ids[0])
+    assert [x["id"] for x in _cmd(d, "status")["canvas"]["layers"]] == ids[::-1]
+    assert _cmd(d, "canvas_layer", action="remove", id=ids[0])["ok"]
+    assert len(_cmd(d, "status")["canvas"]["layers"]) == 1
+
+
+def test_canvas_layouts_are_copies_that_leave_the_layout_page_alone(d, monkeypatch, tmp_path):
+    live = tmp_path / "layout.json"
+    live.write_text('{"version": 1, "strips": []}')
+    monkeypatch.setattr(daemon_mod.lay_mod, "PATH", str(live))
+    monkeypatch.setattr(canvas, "LAYOUT_DIR", str(tmp_path / "copies"))
+    assert not _cmd(d, "canvas_layout", action="create", name="")["ok"]
+    assert not _cmd(d, "canvas_layout", action="create", name="x", source="nope")["ok"]
+    r = _cmd(d, "canvas_layout", action="create", name="Desk only")
+    assert r["ok"]
+    cv = _cmd(d, "status")["canvas"]
+    new = cv["layouts"][0]
+    assert new["name"] == "Desk only" and cv["layout"] == new["id"]
+    assert cv["layout_file"] == str(tmp_path / "copies" / f"{new['id']}.json") and os.path.isfile(cv["layout_file"])
+    assert cv["live_layout"] == str(live)
+    assert _cmd(d, "canvas_layout", action="rename", id=new["id"], name="Desk")["ok"]
+    assert _cmd(d, "status")["canvas"]["layouts"][0]["name"] == "Desk"
+    assert _cmd(d, "canvas_layout", action="use", id="")["ok"] and _cmd(d, "status")["canvas"]["layout"] == ""
+    assert not _cmd(d, "canvas_layout", action="use", id="nope")["ok"]
+    assert _cmd(d, "canvas_layout", action="delete", id=new["id"])["ok"]
+    assert _cmd(d, "status")["canvas"]["layouts"] == [] and not os.path.exists(cv["layout_file"])
+    assert live.read_text() == '{"version": 1, "strips": []}'          # never touched
+
+
+def test_canvas_presets_keep_and_restore_a_whole_setup(d, monkeypatch, tmp_path):
+    monkeypatch.setattr(canvas, "LIB_DIR", str(tmp_path / "lib"))
+    monkeypatch.setattr(canvas, "LAYOUT_DIR", str(tmp_path / "copies"))
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "library.json").write_text('{"items": [{"id": "c1", "name": "x", "file": "c1.gif"}]}')
+    _cmd(d, "canvas_layer", action="add", item="c1", fields={"x": 0.2, "hue": 40})
+    _cmd(d, "set_canvas", follow_brightness=False)
+    assert not _cmd(d, "canvas_preset", action="save", name=" ")["ok"]
+    assert _cmd(d, "canvas_preset", action="save", name="Fire")["ok"]
+    cv = _cmd(d, "status")["canvas"]
+    pid = cv["presets"][0]["id"]
+    assert cv["preset"] == pid and not cv["preset_changed"] and cv["presets"][0]["layers"][0]["hue"] == 40
+    lid = cv["layers"][0]["id"]
+    _cmd(d, "canvas_layer", action="update", id=lid, fields={"hue": 90})
+    _cmd(d, "set_canvas", follow_brightness=True, enabled=False)
+    assert _cmd(d, "status")["canvas"]["preset_changed"]
+    assert _cmd(d, "canvas_preset", action="apply", id=pid)["ok"]
+    cv = _cmd(d, "status")["canvas"]
+    assert cv["enabled"] and cv["follow_brightness"] is False and cv["layers"][0]["hue"] == 40 and not cv["preset_changed"]
+    _cmd(d, "canvas_layout", action="create", name="Mine")
+    _cmd(d, "canvas_preset", action="save", name="On Mine")
+    mine = _cmd(d, "status")["canvas"]["layout"]
+    _cmd(d, "canvas_layout", action="delete", id=mine)                  # a preset whose layout is gone falls back
+    _cmd(d, "canvas_preset", action="apply", id=_cmd(d, "status")["canvas"]["presets"][1]["id"])
+    assert _cmd(d, "status")["canvas"]["layout"] == ""
+    assert _cmd(d, "canvas_preset", action="rename", id=pid, name="Flames")["ok"]
+    assert _cmd(d, "canvas_preset", action="delete", id=pid)["ok"]
+    assert [p["name"] for p in _cmd(d, "status")["canvas"]["presets"]] == ["On Mine"]
+    assert not _cmd(d, "canvas_preset", action="apply", id="nope")["ok"]
+
+
+def test_canvas_layouts_only_place_strips_the_patterns_stay(d, monkeypatch, tmp_path):
+    monkeypatch.setattr(canvas, "LIB_DIR", str(tmp_path / "lib"))
+    monkeypatch.setattr(canvas, "LAYOUT_DIR", str(tmp_path / "copies"))
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "library.json").write_text('{"items": [{"id": "c1", "name": "x", "file": "c1.gif"}]}')
+    _cmd(d, "canvas_layer", action="add", item="c1")
+    _cmd(d, "canvas_layout", action="create", name="Two")
+    two = _cmd(d, "status")["canvas"]
+    assert len(two["layers"]) == 1
+    _cmd(d, "canvas_layout", action="use", id="")
+    assert len(_cmd(d, "status")["canvas"]["layers"]) == 1
+    _cmd(d, "canvas_layout", action="use", id=two["layout"])
+    assert _cmd(d, "canvas_layout", action="delete", id=two["layout"])["ok"]
+    cv = _cmd(d, "status")["canvas"]
+    assert cv["layout"] == "" and len(cv["layers"]) == 1                 # deleting a layout takes no pattern with it
+
+
+def test_a_preset_keeps_which_clone_gives_the_colours(d, monkeypatch, tmp_path):
+    monkeypatch.setattr(canvas, "LAYOUT_DIR", str(tmp_path / "copies"))
+    _cmd(d, "set_canvas", source={"A|1": "s1"})
+    _cmd(d, "canvas_preset", action="save", name="One")
+    pid = _cmd(d, "status")["canvas"]["presets"][0]["id"]
+    assert _cmd(d, "status")["canvas"]["presets"][0]["source"] == {"A|1": "s1"}
+    _cmd(d, "set_canvas", source={"A|1": "s2"})
+    assert _cmd(d, "status")["canvas"]["preset_changed"]
+    _cmd(d, "canvas_preset", action="apply", id=pid)
+    cv = _cmd(d, "status")["canvas"]
+    assert cv["source"] == {"A|1": "s1"} and not cv["preset_changed"]
+
+
+def test_a_scene_can_put_a_canvas_preset_on_and_take_it_off(d, monkeypatch, tmp_path):
+    monkeypatch.setattr(canvas, "LAYOUT_DIR", str(tmp_path / "copies"))
+    _cmd(d, "set_canvas", enabled=False, follow_brightness=False)
+    _cmd(d, "canvas_preset", action="save", name="Game")
+    pid = _cmd(d, "status")["canvas"]["presets"][0]["id"]
+    _cmd(d, "set_canvas", enabled=False, follow_brightness=True)
+    d._scene_canvas_update(pid)
+    cv = _cmd(d, "status")["canvas"]
+    assert cv["enabled"] and cv["follow_brightness"] is False                # the scene's preset is on
+    d._scene_canvas_update(None)
+    cv = _cmd(d, "status")["canvas"]
+    assert not cv["enabled"] and cv["follow_brightness"] is True             # and gone with the scene
+    d._scene_canvas_update("nope")                                           # a deleted preset does nothing
+    assert not _cmd(d, "status")["canvas"]["enabled"]
+
+
+def test_canvas_smoothing_is_a_number_from_zero_to_one(d):
+    assert _cmd(d, "set_canvas", smooth=2)["ok"] and _cmd(d, "status")["canvas"]["smooth"] == 1.0
+    assert not _cmd(d, "set_canvas", smooth="lots")["ok"] and not _cmd(d, "set_canvas", smooth=True)["ok"]
+
+
+def test_a_clone_can_be_the_one_that_gives_a_strips_colours(d, monkeypatch, tmp_path):
+    lay = tmp_path / "layout.json"
+    monkeypatch.setattr(daemon_mod.lay_mod, "PATH", str(lay))
+    layout = daemon_mod.lay_mod.Layout(str(lay))
+    layout.strips = [{"id": "orig", "zone": "Strip|", "clone": False, "x": 0.0, "y": 0.0, "flip": False, "locked": False,
+                      "hidden": False, "segments": [{"angle": 0, "spacing": 10.0, "len": 8}]},
+                     {"id": "copy", "zone": "Strip|", "clone": True, "x": 0.0, "y": 50.0, "flip": False, "locked": False,
+                      "hidden": False, "segments": [{"angle": 0, "spacing": 10.0, "len": 8}]}]
+    layout.save()
+    monkeypatch.setattr(daemon_mod.lay_mod.Layout, "ensure_zones", lambda self, keys: None, raising=False)
+    first = d._canvas_points("Strip|", 8)
+    assert first is not None and first[0][0][1] == 0.0                 # the original's place by default
+    assert _cmd(d, "set_canvas", source={"Strip|": "copy"})["ok"]
+    assert d._canvas_points("Strip|", 8)[0][0][1] == 50.0               # now the clone's
+    assert _cmd(d, "set_canvas", source={"Strip|": "gone"})["ok"]
+    assert d._canvas_points("Strip|", 8)[0][0][1] == 0.0                # a pick that's gone falls back
+    assert not _cmd(d, "set_canvas", source=["x"])["ok"]
+
+
+def test_canvas_screen_adds_one_screen_pattern_and_hides_it_when_off(d, monkeypatch, tmp_path):
+    monkeypatch.setattr(canvas, "LIB_DIR", str(tmp_path / "lib"))
+    monkeypatch.setattr("iridia.screencast.available", lambda: True)
+    monkeypatch.setattr("iridia.screencast.ScreenPlayer.start", lambda self, *a, **k: None)
+    assert not _cmd(d, "canvas_screen", on="yes")["ok"]
+    assert _cmd(d, "canvas_screen", on=True)["ok"]
+    assert _cmd(d, "canvas_screen", on=True)["ok"]                      # asking twice doesn't add a second one
+    cv = _cmd(d, "status")["canvas"]
+    assert cv["enabled"] and [x["item"] for x in cv["layers"]] == ["screen"] and not cv["layers"][0]["hidden"]
+    assert _cmd(d, "canvas_screen", on=False)["ok"]
+    assert _cmd(d, "status")["canvas"]["layers"][0]["hidden"]
+
+
+def test_up_to_three_screens_each_on_its_own(d, monkeypatch, tmp_path):
+    monkeypatch.setattr(canvas, "LIB_DIR", str(tmp_path / "lib"))
+    monkeypatch.setattr("iridia.screencast.available", lambda: True)
+    monkeypatch.setattr("iridia.screencast.ScreenPlayer.start", lambda self, *a, **k: None)
+    assert not _cmd(d, "canvas_screen", on=True, source="screen4")["ok"]
+    for src in ("screen", "screen2", "screen3"):
+        assert _cmd(d, "canvas_screen", on=True, source=src)["ok"]
+    assert not _cmd(d, "canvas_layer", action="add", item="screen2")["ok"]        # one layer for each
+    assert [x["item"] for x in _cmd(d, "status")["canvas"]["layers"]] == ["screen", "screen2", "screen3"]
+    assert _cmd(d, "canvas_screen", on=False, source="screen2")["ok"]
+    hidden = {x["item"]: x["hidden"] for x in _cmd(d, "status")["canvas"]["layers"]}
+    assert hidden == {"screen": False, "screen2": True, "screen3": False}
+    assert _cmd(d, "canvas_screen", on=False)["ok"]                                # no source: all of them
+    assert all(x["hidden"] for x in _cmd(d, "status")["canvas"]["layers"])
+
+
+def test_a_screen_that_comes_back_lies_where_it_did(d, monkeypatch, tmp_path):
+    monkeypatch.setattr(canvas, "LAYOUT_DIR", str(tmp_path / "copies"))
+    import iridia.screencast as sc
+    monkeypatch.setattr(sc, "available", lambda: True)
+    assert _cmd(d, "canvas_screen", on=True)["ok"]
+    lid = _cmd(d, "status")["canvas"]["layers"][0]["id"]
+    _cmd(d, "canvas_layer", action="update", id=lid, fields={"x": 0.3, "w": 0.2, "ease": 0.9})
+    _cmd(d, "canvas_layer", action="remove", id=lid)
+    assert not _cmd(d, "status")["canvas"]["layers"]
+    assert _cmd(d, "canvas_screen", on=True)["ok"]
+    back = _cmd(d, "status")["canvas"]["layers"][0]
+    assert (back["x"], back["w"], back["ease"], back["hidden"]) == (0.3, 0.2, 0.9, False)
+
+
+def test_canvas_brightness_following_can_differ_per_strip_and_belongs_to_a_preset(d, monkeypatch, tmp_path):
+    monkeypatch.setattr(canvas, "LAYOUT_DIR", str(tmp_path / "copies"))
+    assert _cmd(d, "set_canvas", follow_strips={"A|1": False})["ok"]
+    assert not _cmd(d, "set_canvas", follow_strips={"A|1": "no"})["ok"] and not _cmd(d, "set_canvas", follow_strips=[1])["ok"]
+    _cmd(d, "canvas_preset", action="save", name="P")
+    pid = _cmd(d, "status")["canvas"]["presets"][0]["id"]
+    assert _cmd(d, "status")["canvas"]["presets"][0]["follow_strips"] == {"A|1": False}
+    _cmd(d, "set_canvas", follow_strips={})
+    assert _cmd(d, "status")["canvas"]["preset_changed"]
+    _cmd(d, "canvas_preset", action="apply", id=pid)
+    assert _cmd(d, "status")["canvas"]["follow_strips"] == {"A|1": False}
+
+
+def test_a_strip_off_the_monitor_can_have_its_own_brightness_on_the_canvas(d):
+    assert _cmd(d, "set_canvas", bright_strips={"A|1": 140, "B|": 30.6})["ok"]
+    assert _cmd(d, "status")["canvas"]["bright_strips"] == {"A|1": 100, "B|": 30}
+    assert not _cmd(d, "set_canvas", bright_strips={"A|1": "x"})["ok"] and not _cmd(d, "set_canvas", bright_strips=5)["ok"]
+
+
+def test_a_preset_keeps_smoothing_and_averaging(d, monkeypatch, tmp_path):
+    monkeypatch.setattr(canvas, "LAYOUT_DIR", str(tmp_path / "copies"))
+    _cmd(d, "set_canvas", smooth=0.9, average=0.1)
+    _cmd(d, "canvas_preset", action="save", name="P")
+    pid = _cmd(d, "status")["canvas"]["presets"][0]["id"]
+    _cmd(d, "canvas_preset", action="save", name="Q")
+    _cmd(d, "set_canvas", smooth=0.2, average=0.8)
+    assert _cmd(d, "status")["canvas"]["preset_changed"]
+    _cmd(d, "canvas_preset", action="apply", id=pid)
+    cv = _cmd(d, "status")["canvas"]
+    assert (cv["smooth"], cv["average"]) == (0.9, 0.1) and not cv["preset_changed"]

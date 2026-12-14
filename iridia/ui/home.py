@@ -7,14 +7,14 @@ import threading
 
 import cairo
 
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango
 
 from iridia.colors import resolve_colors
 from iridia.i18n import _
 from iridia.theme import hex_rgb
 from iridia.ui import widgets
 from iridia.ui.layout_notify import MiniSlider
-from iridia.ui.widgets import Swatch, button, hbox, icon, label, rgb, themed, vbox
+from iridia.ui.widgets import Dropdown, Swatch, button, hbox, icon, label, rgb, themed, vbox
 
 RADIUS = 28
 
@@ -181,12 +181,23 @@ class Hero(Gtk.Overlay):
         top.append(self.thumb)
         words = vbox(2, hexpand=True)
         words.set_valign(Gtk.Align.CENTER)
-        self.title = label(_("Waiting for the daemon…"), ("display-s",), ellipsize=True)
-        self.sub = label("", ("body", "dim"), ellipsize=True)
+        self.title = label(_("Waiting for the daemon…"), ("display-s",), wrap=True, chars=22)
+        self.sub = label("", ("body", "dim"), wrap=True, chars=26)
+        for lbl in (self.title, self.sub):               # break between words only, so a squeezed column stays readable
+            lbl.set_wrap_mode(Pango.WrapMode.WORD)
         words.append(self.title)
         words.append(self.sub)
         top.append(words)
+        from iridia.ui.canvas_tab import MiniRoom
+        self.mini = MiniRoom()
+        self.mini.set_tooltip_text(_("Your layout, as the LEDs are lit now. Click to open the canvas."))
+        click = Gtk.GestureClick()
+        click.connect("released", lambda *_a: app._tabs["canvas"].set_active(True))
+        self.mini.add_controller(click)
+        self.mini.set_cursor_from_name("pointer")
+        top.append(self.mini)
         body.append(top)
+        self._body, self._top = body, top
 
         self.swatches = hbox(8)
         self.swatches.set_valign(Gtk.Align.CENTER)
@@ -207,7 +218,15 @@ class Hero(Gtk.Overlay):
         self.wave.set_tooltip_text(_("Brightness of all your lights. Moving it stops them following the monitor."))
         self.wave.scale.update_property([Gtk.AccessibleProperty.LABEL], [_("Brightness of all your lights")])
         bottom.append(self.wave)
-        bottom.append(Gtk.Box(hexpand=True))
+        self._spacer = Gtk.Box(hexpand=True)
+        bottom.append(self._spacer)
+        self._canvas_ids: list[str] = []                # "" is canvas off, else a preset's id
+        self._canvas_names: list[str] = []
+        self.canvas_pick = Dropdown([_("Canvas off")], _("Canvas off"), self._pick_canvas,
+                                placeholder=_("Custom canvas"))
+        self.canvas_pick.add_css_class("medium")
+        self.canvas_pick.set_tooltip_text(_("What the strips show: their own looks, or one of your canvas presets"))
+        bottom.append(self.canvas_pick)
         app._freeze_btn = button(_("Freeze colours"), "ac_unit", "tonal medium", app._toggle_freeze,
                                  tooltip=_("Keep these colours when the wallpaper changes"))
         app._freeze_btn.set_valign(Gtk.Align.CENTER)
@@ -216,7 +235,67 @@ class Hero(Gtk.Overlay):
         self.power.set_valign(Gtk.Align.CENTER)
         bottom.append(self.power)
         body.append(bottom)
+        self._bottom = bottom
+        self._tail = [self.canvas_pick, app._freeze_btn, self.power]
+        self._row2 = hbox(12)                           # in a narrow window these move here, under the brightness
+        self._row2.set_visible(False)
+        body.append(self._row2)
+        self._compact = False
+        self.add_tick_callback(self._watch)
         self._off = False
+
+    COMPACT_BELOW, ROOMY_ABOVE = 1100, 1160             # window px; the gap stops it flipping back and forth at the edge
+
+    def _watch(self, _w, _clock):
+        # the window's width, not this card's: a page wider than the window is just cut off, so it can't tell
+        w = self.app.get_width()
+        if w > 1:
+            self._fit(w)
+        return GLib.SOURCE_CONTINUE
+
+    def _fit(self, w):
+        """A narrow window: the neon room drops under the title and the buttons wrap to a second row, so nothing is
+        cut off at the right and the room stays as big as the card allows."""
+        compact = w < self.COMPACT_BELOW or (self._compact and w < self.ROOMY_ABOVE)
+        if compact == self._compact:
+            return
+        self._compact = compact
+        mini, top, body = self.mini, self._top, self._body
+        top.remove(mini)
+        if compact:
+            body.insert_child_after(mini, top)
+            mini.set_content_width(300)
+            mini.set_hexpand(True)
+        else:
+            top.append(mini)
+            mini.set_content_width(520)
+            mini.set_hexpand(False)
+        for wd in self._tail:
+            wd.get_parent().remove(wd)
+            (self._row2 if compact else self._bottom).append(wd)
+        self._spacer.set_visible(not compact)
+        self._row2.set_visible(compact)
+
+    def set_presets(self, presets: list[dict], active: str, on: bool):
+        """The dropdown's choices: canvas off, then each preset; active is the preset playing, and on says the canvas
+        is playing (without a preset, it's a custom canvas)."""
+        off = _("Canvas off")
+        names = [off]
+        for p in presets:                               # two presets can share a name: the list needs them apart
+            n, k = p["name"], 2
+            while n in names:
+                n, k = f"{p['name']} ({k})", k + 1
+            names.append(n)
+        self._canvas_ids = [""] + [p["id"] for p in presets]
+        self._canvas_names = names
+        shown = names[self._canvas_ids.index(active)] if on and active in self._canvas_ids else "" if on else off
+        self.canvas_pick.set_items(names, shown)
+
+    def _pick_canvas(self, name: str):
+        c = self.app.client
+        pid = self._canvas_ids[self._canvas_names.index(name)] if name in self._canvas_names else ""
+        self.app.bg((lambda: c.canvas_preset(action="apply", id=pid)) if pid else (lambda: c.set_canvas(enabled=False)),
+                    lambda r: r.get("ok") is False and self.app.toast(r.get("error", "")))
 
     def _set_brightness(self, v):
         c = self.app.client
@@ -240,21 +319,26 @@ class Hero(Gtk.Overlay):
         night = st.get("night") or {}
         off = bool(st.get("lights_off") or st.get("asleep"))
         brightness = st.get("brightness") or 0
-        name = os.path.splitext(os.path.basename(wallpaper))[0] if wallpaper else ""
-        self.title.set_label(name or _("No wallpaper found yet"))
-        self.title.set_tooltip_text(wallpaper or None)
+        cv = st.get("canvas") or {}
+        playing = bool(cv.get("enabled")) and any(x.get("running") and not x.get("hidden") for x in cv.get("layers", []))
+        preset = next((x.get("name") for x in cv.get("presets", []) if x.get("id") == cv.get("preset")), "")
+        # what the lights are doing, not the wallpaper's file name (downloaded files keep names that mean nothing)
         if st.get("asleep"):
-            sub = _("Off while the PC sleeps")
+            head, sub = _("Asleep"), _("Off while the PC sleeps")
         elif st.get("lights_off"):
-            sub = _("Lights are off")
+            head, sub = _("Lights off"), _("Use the power button to turn them on")
+        elif playing:
+            head, sub = _("Canvas is playing"), preset or _("Your own mix of patterns")
         elif frozen:
-            sub = _("Colours frozen: a new wallpaper won't change them")
+            head, sub = _("Colours frozen"), _("A new wallpaper won't change them")
         elif night.get("active"):
-            sub = _("Night mode until {time}, at most {cap}%").format(time=night.get("end"), cap=night.get("cap"))
+            head, sub = _("Night mode"), _("Until {time}, at most {cap}%").format(time=night.get("end"), cap=night.get("cap"))
         elif not wallpaper:
-            sub = _("Your lights use these colours until Iridia finds your wallpaper")
+            head, sub = _("Your colours"), _("Used until Iridia finds your wallpaper")
         else:
-            sub = _("Your lights follow this wallpaper")
+            head, sub = _("Following your wallpaper"), _("Your lights match its colours")
+        self.title.set_label(head)
+        self.thumb.set_tooltip_text(os.path.basename(wallpaper) if wallpaper else None)
         self.sub.set_label(sub)
         self.thumb.show_path(wallpaper)
         self.wave.set_quiet(int(brightness))

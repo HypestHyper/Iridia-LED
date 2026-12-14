@@ -160,6 +160,119 @@ def running_apps(proc: str = "/proc") -> set[str]:
     return out
 
 
+def hypr_classes(clients) -> list[str]:
+    """Window classes from Hyprland's `j/clients`."""
+    return [str(c.get("class") or c.get("initialClass") or "") for c in clients
+            if isinstance(c, dict) and c.get("mapped", True)] if isinstance(clients, list) else []
+
+
+def sway_classes(node, out=None) -> list[str]:
+    """App ids (or X11 classes) of every window in swaymsg's tree."""
+    out = [] if out is None else out
+    if isinstance(node, dict):
+        app = node.get("app_id") or (node.get("window_properties") or {}).get("class")
+        if app and node.get("pid"):
+            out.append(str(app))
+        for k in ("nodes", "floating_nodes"):
+            for n in node.get(k) or []:
+                sway_classes(n, out)
+    return out
+
+
+def desktop_apps() -> dict[str, str]:
+    """Installed apps, from their .desktop files: {window class or program name: its name}. The class is the file's
+    StartupWMClass, else the program it starts."""
+    dirs = [os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "applications")]
+    dirs += [os.path.join(d, "applications") for d in
+             (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":") if d]
+    out: dict[str, str] = {}
+    for d in dirs:
+        try:
+            names = [n for n in os.listdir(d) if n.endswith(".desktop")]
+        except OSError:
+            continue
+        for n in names:
+            fields = {}
+            try:
+                with open(os.path.join(d, n), encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if line.startswith("["):
+                            if fields:                       # only the main section, not its actions
+                                break
+                            continue
+                        k, _eq, v = line.partition("=")
+                        fields.setdefault(k.strip(), v.strip())
+            except OSError:
+                continue
+            if fields.get("Type", "Application") != "Application" or fields.get("NoDisplay") == "true" \
+                    or fields.get("Hidden") == "true":
+                continue
+            cls = fields.get("StartupWMClass")
+            if not cls:
+                args = [a for a in (fields.get("Exec") or "").split() if a not in ("env", "flatpak", "run") and "=" not in a]
+                cls = args[0].replace("\\", "/").rsplit("/", 1)[-1] if args else ""
+            if cls and cls.lower() not in {k.lower() for k in out}:
+                out[cls] = fields.get("Name") or cls
+    return out
+
+
+def open_apps() -> tuple[str, list[str], dict[str, str]]:
+    """The apps with a window open now, by the desktop's own way, so scenes can offer them in a list: (how, names,
+    titles). A Steam game inside gamescope shows as steam_app_N, with its title; titles says what to show for a name.
+    Where the desktop won't say (GNOME, KDE, others), the running programs that are installed apps: how is "running"."""
+    method = FocusWatch.pick_method()
+    names: list[str] = []
+    try:
+        if method == "hyprland":
+            socks = hypr_sockets()
+            names = hypr_classes(hypr_request(socks[0], "j/clients")) if socks else []
+        elif method == "sway":
+            names = sway_classes(json.loads(_out(["swaymsg", "-t", "get_tree"]) or "{}"))
+        elif method == "x11" and shutil.which("xprop"):
+            ids = re.findall(r"0x[0-9a-fA-F]+", _out(["xprop", "-root", "_NET_CLIENT_LIST"]))
+            names = [xprop_window(_out(["xprop", "-id", i, "WM_CLASS", "_NET_WM_STATE"]))[0] for i in ids[:60]]
+    except (OSError, ValueError):
+        names = []
+    how = method
+    if not names:
+        how = "running"
+        known = {k.lower(): k for k in desktop_apps()}
+        names = [known[a.lower()] for a in running_apps() if a.lower() in known]
+    games = steam_games()
+    if games:                                   # a game in gamescope's window, or one with no window listed
+        names = [n for n in names if n.lower() != "gamescope"] + sorted(games)
+    seen, out = set(), []
+    for n in names:
+        if n and n.lower() not in seen:
+            seen.add(n.lower())
+            out.append(n)
+    out = sorted(out, key=str.lower)[:60]
+    return how, out, {n: t for n in out if (t := steam_title(n))}
+
+
+def steam_games(proc: str = "/proc") -> set[str]:
+    """steam_app_N for each Steam game running now."""
+    return {a for a in running_apps(proc) if re.fullmatch(r"steam_app_\d+", a)}
+
+
+def steam_title(app: str, roots=None) -> str:
+    """A Steam game's name ("steam_app_3058630" -> its title), from its appmanifest; "" if not found."""
+    m = re.fullmatch(r"steam_app_(\d+)", app or "")
+    if not m:
+        return ""
+    home = os.path.expanduser("~")
+    for root in roots or (f"{home}/.local/share/Steam/steamapps", f"{home}/.steam/steam/steamapps",
+                          f"{home}/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps"):
+        try:
+            with open(os.path.join(root, f"appmanifest_{m.group(1)}.acf"), encoding="utf-8", errors="replace") as f:
+                found = re.search(r'"name"\s+"([^"]*)"', f.read())
+        except OSError:
+            continue
+        if found:
+            return found.group(1)
+    return ""
+
+
 def _proc_running(name: str) -> bool:
     return name in running_apps()
 
@@ -183,10 +296,16 @@ class FocusWatch:
         self.interval = 3.0
         self.wanted: set[str] = set()           # apps worth looking for in the fallback
         self.script_log = []                    # what the KWin script says it saw (IRIDIA_KWIN_DEBUG)
+        self._alias = ""                        # a name the front window also goes by
         self.kde_window = ""                    # KDE: KWin's id for the window in front
 
     # -- state
     def _set(self, front: str, fullscreen: bool, running: set[str] | None = None):
+        self._alias = ""
+        if front.lower() == "gamescope":                  # a Steam game in gamescope's window is the game
+            games = sorted(steam_games())
+            if games:
+                front, self._alias = games[0], "gamescope"     # scenes made for gamescope still match
         changed = (front, fullscreen) != (self.front, self.fullscreen)
         self.front, self.fullscreen = front, fullscreen
         if running is not None and running != self.running:
@@ -199,7 +318,7 @@ class FocusWatch:
                 logger.debug(f"Focus handler failed: {e}")
 
     def state(self):
-        return self.front, self.fullscreen, set(self.running)
+        return self.front, self.fullscreen, set(self.running) | ({self._alias} if self._alias else set())
 
     # -- start / stop
     def set_needed(self, on: bool, interval: float = 3.0, wanted=()):

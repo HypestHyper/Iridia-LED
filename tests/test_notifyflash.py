@@ -147,3 +147,4 @@ def test_between_a_and_b_the_band_is_counted_in_leds_too():
     f = nf.Flash(leds, (255, 0, 0), "sweep", 1.0, now=0.0, band=4)
     fr = f.mix("s", [(0, 0, 0)] * 40, now=0.5)
     assert 3 <= sum(1 for c in fr if c[0] >= 250) <= 4
+

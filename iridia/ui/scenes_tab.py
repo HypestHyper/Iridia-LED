@@ -15,7 +15,7 @@ from iridia.ui.widgets import (Dropdown, Group, Swatch, button, card, hbox, labe
                                wrap_row)
 
 KIND_NAMES = {"none": _("Nothing"), "off": _("Off"), "dim": _("Dimmer"), "color": _("One colour"),
-              "effect": _("Effect")}
+              "effect": _("Effect"), "canvas": _("Canvas preset")}
 HOW = {"hyprland": _("Hyprland says which window is in front."),
        "sway": _("Sway says which window is in front."),
        "kde": _("KDE Plasma says which window is in front (through a small KWin script Iridia loads while this "
@@ -26,7 +26,7 @@ HOW = {"hyprland": _("Hyprland says which window is in front."),
                       "\"anything fullscreen\" can't be told.")}
 
 
-WHEN_NAMES = {"fullscreen": _("Anything fullscreen"), "apps": _("These apps")}
+WHEN_NAMES = {"fullscreen": _("Anything fullscreen"), "apps": _("A specific app")}
 
 
 def strip_list(st: dict, with_hidden: bool = False) -> list[tuple]:
@@ -42,10 +42,13 @@ def strip_list(st: dict, with_hidden: bool = False) -> list[tuple]:
     return out
 
 
-def look_text(look) -> str:
+def look_text(look, presets=()) -> str:
     if not look:
         return _("Nothing")
     k = look["kind"]
+    if k == "canvas":
+        name = next((p["name"] for p in presets if p["id"] == look["preset"]), None)
+        return _("Canvas: {name}").format(name=name) if name else _("Canvas preset (none picked)")
     if k == "off":
         return _("Off")
     if k == "dim":
@@ -60,11 +63,12 @@ class LookEditor(Gtk.Box):
     with a brightness; on_change(look or None) when it's changed."""
 
     def __init__(self, app, look: dict | None, on_change: Callable, allow_none: bool = True,
-                 on_try: Callable | None = None):
+                 on_try: Callable | None = None, presets: Callable | None = None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self._app, self._cb, self._quiet = app, on_change, False
         self._look = scenes.clean_look(look) or ({"kind": "dim", "bright": 20} if not allow_none else None)
-        kinds = [k for k in KIND_NAMES if allow_none or k != "none"]
+        self._presets = presets                # callable -> the canvas presets: only scenes offer them
+        kinds = [k for k in KIND_NAMES if (allow_none or k != "none") and (presets is not None or k != "canvas")]
         self.kind = Group([(k, KIND_NAMES[k]) for k in kinds], self._look["kind"] if self._look else "none",
                           self._kind)
         row = wrap_row(10, self.kind)
@@ -83,8 +87,37 @@ class LookEditor(Gtk.Box):
                                EFFECT_NAMES.get((self._look or {}).get("effect", "breathing")),
                                lambda v: self._set(effect=EFFECT_KEYS.get(v, "breathing")))
         r.append(self.effect)
+        self.preset = Dropdown(self._labels()[0], self._preset_name(), self._pick_preset)
+        r.append(self.preset)
         self.append(r)
         self._shown()
+
+    def _presets_now(self) -> list:
+        return list(self._presets()) if self._presets else []
+
+    def _labels(self):
+        """(names, ids): two presets can share a name, so the second is shown as 'name (2)', as on Home."""
+        names, ids = [], []
+        for p in self._presets_now():
+            n, k = p["name"], 2
+            while n in names:
+                n, k = f"{p['name']} ({k})", k + 1
+            names.append(n)
+            ids.append(p["id"])
+        return names, ids
+
+    def _preset_name(self):
+        names, ids = self._labels()
+        want = (self._look or {}).get("preset")
+        return names[ids.index(want)] if want in ids else None
+
+    def _pick_preset(self, name):
+        if self._quiet or not self._look or self._look["kind"] != "canvas":
+            return
+        names, ids = self._labels()
+        pid = ids[names.index(name)] if name in names else ""
+        self._look = scenes.clean_look({"kind": "canvas", "preset": pid})
+        self._cb(self.get())
 
     def get(self) -> dict | None:
         return dict(self._look) if self._look else None
@@ -108,6 +141,9 @@ class LookEditor(Gtk.Box):
     def _shown(self):
         k = self._look["kind"] if self._look else "none"
         self.bright.set_visible(k in ("dim", "color", "effect"))
+        self.preset.set_visible(k == "canvas")
+        if k == "canvas":
+            self.preset.set_items(self._labels()[0], self._preset_name())
         self.swatch.set_visible(k == "color")
         self.effect.set_visible(k == "effect")
 
@@ -116,6 +152,9 @@ class LookEditor(Gtk.Box):
             return
         if k == "none":
             self._look = None
+        elif k == "canvas":
+            first = self._presets_now()[:1]
+            self._look = {"kind": "canvas", "preset": first[0]["id"] if first else ""}
         else:
             base = {"kind": k, "bright": int(self.bright.scale.get_value()), "hex": self.swatch.hex,
                     "effect": EFFECT_KEYS.get(self.effect.value() or "", "breathing")}
@@ -172,21 +211,30 @@ class ScenesPage:
         self._list = vbox(8)
         page.append(self._list)
 
+        adv = Gtk.Expander(label=_("Settings: ignored apps and delays"))
+        adv_box = vbox(10)
+        adv_box.set_margin_top(8)
+        adv.set_child(adv_box)
+        page.append(adv)
+
         c = card()
-        c.append(label(_("Never for these"), ("heading",)))
-        c.append(label(_("Apps that never count as fullscreen: a browser playing a video, say."), ("small", "dim"),
-                       wrap=True))
+        c.append(label(_("Ignored apps"), ("heading",)))
+        c.append(label(_("These never count as \"fullscreen\", like a browser playing a video. Click one that's "
+                         "open now, or type its name."), ("small", "dim"), wrap=True))
         self._ignore = wrap_row(6)
         c.append(self._ignore)
         self._ign_entry = Gtk.Entry(placeholder_text=_("App name, like firefox"), hexpand=True)
         self._ign_entry.connect("activate", lambda *_a: self._add_ignore())
         c.append(hbox(8, self._ign_entry, button(_("Add"), "block", "tonal small", self._add_ignore)))
-        self._ign_seen = wrap_row(6)
-        c.append(self._ign_seen)
-        page.append(c)
+        self._ign_open = vbox(4)                       # what's open now, to click
+        c.append(self._ign_open)
+        c.append(button(_("Refresh the list"), "refresh", "text small",
+                        lambda: self._fill_open(self._ign_open, lambda a: self._send(ignore=a), _("Never count it"),
+                                                "block")))
+        adv_box.append(c)
 
         c = card()
-        c.append(label(_("Timing"), ("heading",)))
+        c.append(label(_("Delays"), ("heading",)))
         r = wrap_row(10)
         st = self._sc
         self._on = MiniSlider(_("Comes on after"), 0, 10, st["on_delay"], 0.5, "s",
@@ -201,7 +249,7 @@ class ScenesPage:
         c.append(r)
         c.append(label(_("A short wait keeps the lights steady when you switch away from a game for a moment."),
                        ("small", "faint"), wrap=True))
-        page.append(c)
+        adv_box.append(c)
         self._apply(st)
 
     # -- talking to the daemon
@@ -241,7 +289,11 @@ class ScenesPage:
     def _when(self, sc) -> str:
         if sc["when"] == "fullscreen":
             return _("When anything is fullscreen")
-        return _("When {apps} is in front").format(apps=", ".join(sc["apps"]))
+        from iridia.focuswatch import steam_title
+        apps = ", ".join(steam_title(a) or a for a in sc["apps"])
+        if sc.get("fs_only"):
+            return _("When {apps} is fullscreen").format(apps=apps)
+        return _("When {apps} is in front").format(apps=apps)
 
     def _row(self, i, sc, n, active):
         c = card(spacing=6)
@@ -254,18 +306,20 @@ class ScenesPage:
         if active:
             name.append(label(_("On now"), ("chip", "ok")))
         txt.append(name)
-        txt.append(label(f"{self._when(sc)} · {look_text(sc['look'])} · {self._where(sc)}", ("small", "dim"),
-                         wrap=True))
+        txt.append(label(self._when(sc), ("small", "dim"), wrap=True))
+        txt.append(label(_("{look} on {where}").format(
+            look=look_text(sc["look"], (self._st.get("canvas") or {}).get("presets", [])), where=self._where(sc)),
+            ("small", "dim"), wrap=True))
         top.append(txt)
-        up = button(None, "expand_less", "flat small", lambda: self._send(move_scene={"id": sc["id"], "to": i - 1}),
+        up = button(None, "expand_less", "flat", lambda: self._send(move_scene={"id": sc["id"], "to": i - 1}),
                     tooltip=_("Up: wins over the ones below"))
-        down = button(None, "expand_more", "flat small",
+        down = button(None, "expand_more", "flat",
                       lambda: self._send(move_scene={"id": sc["id"], "to": i + 1}), tooltip=_("Down"))
         up.set_sensitive(i > 0)
         down.set_sensitive(i < n - 1)
         for b in (up, down,
-                  button(None, "play_arrow", "flat small", lambda: self._try(sc), tooltip=_("Try it")),
-                  button(None, "edit", "flat small", lambda: self._open(sc), tooltip=_("Change this scene"))):
+                  button(None, "play_arrow", "flat", lambda: self._try(sc), tooltip=_("Try it")),
+                  button(None, "edit", "flat", lambda: self._open(sc), tooltip=_("Change this scene"))):
             top.append(b)
         c.append(top)
         if not sc["on"]:
@@ -279,37 +333,35 @@ class ScenesPage:
         self._editing = dict(sc) if sc else None
         sc = sc or {"name": "", "when": "fullscreen", "apps": [], "targets": ["*"],
                     "look": {"kind": "dim", "bright": 20}}
-        c.append(label(_("Change this scene") if self._editing else _("New scene"), ("heading",)))
+        c.append(label(_("Change this scene") if self._editing else _("New scene"), ("title",)))
         self._name = Gtk.Entry(placeholder_text=_("Name, like Games or Films"), hexpand=True)
         self._name.set_text(sc["name"])
         c.append(self._name)
 
-        c.append(label(_("When"), ("body",)))
+        c.append(label(_("1. When should it show?"), ("heading",)))
         self._apps_box = vbox(6)
         self._when_grp = Group([(k, WHEN_NAMES[k]) for k in scenes.WHEN], sc["when"],
                                lambda v: self._apps_box.set_visible(v == "apps"))
         c.append(self._when_grp)
         self._apps_sel = list(sc["apps"])
         self._apps_row = wrap_row(6)
-        self._apps_box.append(label(_("While one of these is in front, fullscreen or not. Names are the app's "
+        self._apps_box.append(label(_("While one of these is in front (fullscreen or not, unless you tick the box below). Names are the app's "
                                       "own (its window class), like mpv or steam_app_1091500."), ("small", "dim"),
                                     wrap=True))
         self._apps_box.append(self._apps_row)
         self._app_entry = Gtk.Entry(placeholder_text=_("App name, like mpv or steam_app_1091500"), hexpand=True)
         self._app_entry.connect("activate", lambda *_a: self._add_app())
         self._apps_box.append(hbox(8, self._app_entry, button(_("Add"), "add", "tonal small", self._add_app)))
-        seen = self._sc.get("seen") or []
-        if seen:
-            self._apps_box.append(label(_("Seen fullscreen lately"), ("small", "faint")))
-            sr = wrap_row(6)
-            for a in seen[:16]:
-                sr.append(button(a, "add", "text small", lambda a=a: self._add_app(a), tooltip=_("Add it")))
-            self._apps_box.append(sr)
+        self._fs_only = Gtk.CheckButton(label=_("Only while it's fullscreen"), active=bool(sc.get("fs_only")))
+        self._apps_box.append(self._fs_only)
+        self._pick_apps = vbox(4)                      # what's open now, to click: filled in a moment
+        self._apps_box.append(self._pick_apps)
+        self._fill_open(self._pick_apps, lambda a: self._add_app(a), _("Add it"), "add")
         self._apps_box.set_visible(sc["when"] == "apps")
         c.append(self._apps_box)
         self._show_apps()
 
-        c.append(label(_("Which strips"), ("body",)))
+        c.append(label(_("2. Which strips?"), ("heading",)))
         targets = set(sc["targets"])
         self._all = Gtk.CheckButton(label=_("Everything"), active="*" in targets)
         c.append(self._all)
@@ -323,8 +375,9 @@ class ScenesPage:
         self._all.connect("toggled", lambda *_a: srow.set_sensitive(not self._all.get_active()))
         srow.set_sensitive(not self._all.get_active())
 
-        c.append(label(_("What they do"), ("body",)))
+        c.append(label(_("3. What should they do?"), ("heading",)))
         self._look = LookEditor(self.app, sc["look"], lambda _l: None, allow_none=False,
+                                presets=lambda: (self._st.get("canvas") or {}).get("presets", []),
                                 on_try=lambda look: self._try(dict(self._gather() or {}, look=look)))
         c.append(self._look)
 
@@ -344,6 +397,31 @@ class ScenesPage:
         if not self._apps_sel:
             self._apps_row.append(label(_("None yet."), ("small", "faint")))
 
+    def _fill_open(self, box, on_pick, tip, icon_name):
+        """What's open now, plus what has been seen fullscreen, as buttons in box (asked of the daemon in the
+        background: the desktop is asked in its own way)."""
+        widgets.clear(box)
+        seen = list(self._sc.get("seen") or [])
+
+        def show(r):
+            widgets.clear(box)
+            apps = r.get("apps", []) if isinstance(r, dict) else []
+            how = r.get("how") if isinstance(r, dict) else ""
+            titles = r.get("titles", {}) if isinstance(r, dict) else {}
+            for title, names in ((_("Open now") if how != "running" else _("Running now"), apps),
+                                 (_("Seen fullscreen lately"), [a for a in seen if a.lower() not in
+                                                               {x.lower() for x in apps}])):
+                if names:
+                    box.append(label(title, ("small", "faint")))
+                    row = wrap_row(6)
+                    for a in names[:30]:
+                        row.append(button(titles.get(a, a), icon_name, "text small", lambda a=a: on_pick(a),
+                                          tooltip=f"{tip}: {a}" if a in titles else tip))
+                    box.append(row)
+            if not apps and not seen:
+                box.append(label(_("No apps found yet. Type the app's name above."), ("small", "faint")))
+        self.app.bg(self.app.client.open_apps, show)
+
     def _add_app(self, name: str | None = None):
         name = (name or self._app_entry.get_text()).strip()
         if not name:
@@ -361,7 +439,8 @@ class ScenesPage:
     def _gather(self) -> dict | None:
         targets = ["*"] if self._all.get_active() else [k for k, cb in self._strips.items() if cb.get_active()]
         return {"name": self._name.get_text().strip(), "when": self._when_grp.active() or "fullscreen",
-                "apps": list(self._apps_sel), "targets": targets, "look": self._look.get()}
+                "apps": list(self._apps_sel), "fs_only": self._fs_only.get_active(), "targets": targets,
+                "look": self._look.get()}
 
     def _save(self):
         sc = self._gather()
@@ -408,7 +487,7 @@ class ScenesPage:
             elif s.get("running"):
                 parts.append(_("Running now: {apps}.").format(apps=", ".join(s["running"])))
             on = [names[i] for i in active if i in names]
-            parts.append(_("Showing: {look}.").format(look=", ".join(on) if on else _("Nothing")))
+            parts.append(_("Scene on: {look}.").format(look=", ".join(on)) if on else _("No scene is on."))
             self._now.set_label(" ".join(p for p in parts if p))
         key = (repr(lst), tuple(active), repr(strip_list(self._st, True)))
         if key != self._list_now:
@@ -435,8 +514,4 @@ class ScenesPage:
         seen = s.get("seen") or []
         if seen != self._seen_now:
             self._seen_now = seen
-            widgets.clear(self._ign_seen)
-            for a in seen[:16]:
-                self._ign_seen.append(button(a, None, "text small", lambda a=a: self._ign_entry.set_text(a),
-                                             tooltip=_("Use this name")))
-            self._ign_seen.set_visible(bool(seen))
+            self._fill_open(self._ign_open, lambda a: self._send(ignore=a), _("Never count it"), "block")

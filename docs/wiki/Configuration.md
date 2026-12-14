@@ -138,7 +138,8 @@ with one entry per zone; a device without zones keeps the zone settings on itsel
 | `calibration_profile` | Profile name for Calibrated |
 | `brightness_sync` | Follow the monitor |
 | `manual_brightness` | 0 to 100, used when not following |
-| `brightness_range` | `[min, max]` the monitor's brightness is mapped onto |
+| `brightness_range` | `[min, max]` the least and most the strip goes to: the monitor's brightness, kept between them |
+| `range_remap` | `false`: the monitor's brightness is kept between the range's two numbers (floor and ceiling). `true`: its 0 to 100% is stretched across the range |
 | `invert_brightness` | Bias lighting |
 | `gamma_correction`, `gamma_value` | Gamma on/off and its value (default 2.2) |
 | `strip_type` | `addressable`, `addressable12`, `single`, `rgbw`; missing means automatic |

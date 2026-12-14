@@ -83,11 +83,13 @@ class Board(Gtk.Grid):
         self._width = 0
         self._cellmin = 0       # the narrowest a one-column card can be
         self._job = None
+        self._seen = 0
 
     def watch(self, sw: Gtk.ScrolledWindow):
         """Follow the width of the scroller holding the board: its page size is that width, and changes
         only when the window does (no work at all while nothing changes)."""
         sw.get_hadjustment().connect("notify::page-size", lambda *_a: self._check())
+        sw.add_tick_callback(self._tick)            # the signal alone missed a window that shrank with the page
 
     def set_items(self, items):
         """items: [(widget, size)], in order."""
@@ -98,13 +100,25 @@ class Board(Gtk.Grid):
         """The width there is to fill: that of the scroller holding the board (which, unlike the board,
         follows the window, not the board's own columns)."""
         sw = self.get_ancestor(Gtk.ScrolledWindow)
-        return sw.get_width() if sw is not None else self.get_width()
+        return int(sw.get_hadjustment().get_page_size()) if sw is not None else self.get_width()   # the width it has now, not last frame's
+
+    def _tick(self, _w, _clock):
+        if int(self._avail()) != self._seen:
+            self._seen = int(self._avail())
+            self._check()
+        return GLib.SOURCE_CONTINUE
+
+    def _measure_min(self) -> int:
+        """The narrowest a one-column card can be: what each card needs, shared out over the columns it spans."""
+        return max([(w.measure(Gtk.Orientation.HORIZONTAL, -1)[0] - self.GAP * (SPAN.get(size, (1, 1))[0] - 1))
+                    // SPAN.get(size, (1, 1))[0] for w, size in self._items] or [0])
 
     def _check(self):
         """The width there is now. A change in columns (or a big change in width, which changes how
         tall a card needs to be) repacks it, after this layout."""
         width = self._avail()
         if width > 0 and self._job is None:
+            self._cellmin = self._measure_min()            # cards change as you use them: their need is read afresh
             cell = max(self.CELL, self._cellmin)
             cols = max(1, min(8, (width + self.GAP) // (cell + self.GAP)))
             if cols != self._cols or abs(width - self._width) > 40:
@@ -127,8 +141,7 @@ class Board(Gtk.Grid):
         for w, _size in self._items:
             w.set_size_request(-1, -1)
         # the narrowest a column can be: what each card needs, shared out over the columns it spans
-        self._cellmin = max([(w.measure(Gtk.Orientation.HORIZONTAL, -1)[0] - self.GAP * (SPAN.get(size, (1, 1))[0] - 1))
-                             // SPAN.get(size, (1, 1))[0] for w, size in self._items] or [0])
+        self._cellmin = self._measure_min()
         if self._width:
             # no more columns than fit with the narrowest a card can be
             cols = self._cols = max(1, min(cols, (self._width + self.GAP) // (max(self.CELL, self._cellmin)
@@ -178,7 +191,7 @@ class FavoritesPage:
         self._edit_btn = button(_("Arrange"), "edit", "text small", self._toggle_edit)
         self.head_buttons = [button(_("New card"), "add", "tonal small", lambda: self._open_card(None)),
                              button(_("New look"), "palette", "text small", lambda: self._open_look(None)),
-                             button(_("Add"), "add", "text small", self._toggle_add,
+                             button(_("Add item"), "add", "text small", self._toggle_add,
                                     tooltip=_("Add a look, a setup or a switch on its own")),
                              self._edit_btn]
         for b in self.head_buttons:

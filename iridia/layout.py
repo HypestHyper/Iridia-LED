@@ -338,6 +338,26 @@ def path_points(strip: dict, n: int) -> list[tuple[float, float]]:
     return pts
 
 
+def shown(strips, devices: dict, clones: bool = False) -> list[tuple[dict, int]]:
+    """(strip, LED count) for the strips the Layout page draws: not hidden strips, only zones that are
+    switched on and not hidden on the Devices tab, and clones only when asked. devices is the config's devices."""
+    out = []
+    for s in strips:
+        if (s.get("clone") and not clones) or s.get("hidden"):
+            continue
+        dev, _sep, zn = s["zone"].partition("|")
+        dc = devices.get(dev)
+        zc = (dc.get("zones") or {}).get(zn) if isinstance(dc, dict) and zn else dc
+        if not isinstance(dc, dict) or not isinstance(zc, dict):
+            continue
+        if not dc.get("enabled", True) or not zc.get("enabled", True) or zc.get("hidden"):
+            continue
+        n = int(zc.get("led_count") or 0)
+        if n > 0:
+            out.append((s, n))
+    return out
+
+
 def hidden_path(strip: dict, n: int) -> list[bool]:
     """For each LED in path order: is it left out of the drawing?"""
     out = [False] * max(0, n)

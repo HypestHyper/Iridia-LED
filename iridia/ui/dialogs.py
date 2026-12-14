@@ -143,9 +143,9 @@ def _native(parent, title, action, accept, on_done, initial_name=None, flt=None)
     dlg.show()
 
 
-def open_file(parent, title: str, on_done: Callable[[str], None], patterns=("*.json",)):
+def open_file(parent, title: str, on_done: Callable[[str], None], patterns=("*.json",), name="JSON"):
     f = Gtk.FileFilter()
-    f.set_name("JSON")
+    f.set_name(name)
     for p in patterns:
         f.add_pattern(p)
     if not hasattr(Gtk, "FileDialog"):

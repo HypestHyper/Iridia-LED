@@ -7,7 +7,7 @@ You make as many scenes as you like, each "when this happens, these strips look 
 Settings (config "scenes"):
   enabled       on or off, for all of them
   scenes        [{"id": "a1b2", "name": "Games", "on": true, "when": "fullscreen" | "apps",
-                  "apps": ["steam_app_1091500", ...], "targets": ["*"] or ["Device|Zone", ...],
+                  "apps": ["steam_app_1091500", ...], "fs_only": false (apps: only while fullscreen), "targets": ["*"] or ["Device|Zone", ...],
                   "look": {...}}], in order: where two want the same strip, the one higher up wins
   ignore        apps that never count as fullscreen (a browser playing a video, say)
   on_delay      seconds something has to stay before the look comes on
@@ -16,7 +16,8 @@ Settings (config "scenes"):
 
 Older settings ("look" for anything fullscreen and "apps": [{"app", "look"}]) become scenes.
 
-A look: {"kind": "off" | "dim" | "color" | "effect", "bright": 0-100, "hex": "rrggbb", "effect": name}.
+A look: {"kind": "off" | "dim" | "color" | "effect", "bright": 0-100, "hex": "rrggbb", "effect": name}, or
+{"kind": "canvas", "preset": id}: the canvas plays that preset while the scene shows (its targets don't matter).
 """
 import hashlib
 import re
@@ -24,7 +25,7 @@ import secrets
 
 from iridia import animations
 
-KINDS = ("off", "dim", "color", "effect")
+KINDS = ("off", "dim", "color", "effect", "canvas")
 SEEN_MAX = 40
 APPS_MAX = 40
 SCENES_MAX = 40
@@ -64,6 +65,9 @@ def clean_look(raw) -> dict | None:
         return None
     kind = raw["kind"]
     out = {"kind": kind}
+    if kind == "canvas":
+        out["preset"] = str(raw.get("preset") or "")[:32]
+        return out
     if kind != "off":
         out["bright"] = _num(raw.get("bright"), 20 if kind == "dim" else 100, 0, 100, int)
     if kind == "color":
@@ -109,6 +113,7 @@ def clean_scene(raw) -> dict | None:
     sid = str(raw.get("id") or "")
     return {"id": sid if re.fullmatch(r"[0-9a-f]{4,12}", sid) else secrets.token_hex(3), "name": name,
             "on": bool(raw.get("on", True)), "when": when, "apps": apps if when == "apps" else [],
+            "fs_only": when == "apps" and raw.get("fs_only") is True,       # these apps, but only while fullscreen
             "targets": targets, "look": look}
 
 
@@ -178,7 +183,8 @@ def pick(st: dict, front: str, fullscreen: bool, running=()) -> tuple:
         if not sc["on"]:
             continue
         if sc["when"] == "apps" and here & {app_key(a) for a in sc["apps"]}:
-            out.append(sc["id"])
+            if not sc.get("fs_only") or (fullscreen and app_key(front) in {app_key(a) for a in sc["apps"]}):
+                out.append(sc["id"])
         elif sc["when"] == "fullscreen" and fs:
             out.append(sc["id"])
     return tuple(out)
@@ -189,6 +195,8 @@ def overlay(look: dict | None) -> dict | None:
     if not look:
         return None
     kind = look["kind"]
+    if kind == "canvas":
+        return None                  # not a look on the strips: the daemon puts the canvas preset on
     if kind == "off":
         return {"power": "off"}
     if kind == "dim":

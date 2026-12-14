@@ -19,6 +19,7 @@ EFFECT_NAMES = {"pulse": _("Pulse"), "flash": _("Flash"), "sweep": _("Sweep"), "
                 "fill": _("Fill"), "ripple": _("Ripple")}
 DIRECTION_NAMES = {"ab": _("A to B"), "ba": _("B to A"), "abba": _("A to B and back"),
                    "out": _("From the middle out")}
+MOVING_EFFECTS = ("sweep", "comet", "fill", "ripple")      # the ones that use direction and band
 HOLD_SEC = 3.0                  # local edits win over the daemon's status for this long
 
 

@@ -73,6 +73,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(run))
     monkeypatch.setenv("PATH", str(bin_))
     monkeypatch.setenv("FAKE_OPENRGB_LOG", str(starts))
+    # only the fakes count as "OpenRGB processes": the real OpenRGB on this machine must neither fail the tests nor
+    # be stopped by them
+    real = osrv.processes
+    monkeypatch.setattr(osrv, "processes", lambda: [(p, a) for p, a in real() if len(a) > 1 and
+                                                    os.path.basename(a[0]).startswith("python") and
+                                                    a[1].endswith("/openrgb")])
     monkeypatch.setenv("FAKE_SYSTEMCTL_LOG", str(calls))
     for var in ("XDG_CONFIG_HOME", "INVOCATION_ID", "FAKE_OPENRGB_MODE", "FAKE_SYSTEMD", "FAKE_GST",
                 "FAKE_ENABLED", "FAKE_ACTIVE"):
@@ -593,3 +599,23 @@ def test_run_by_systemd_is_the_service_itself_not_its_children(monkeypatch):
     monkeypatch.delenv("SYSTEMD_EXEC_PID")
     monkeypatch.delenv("INVOCATION_ID")
     assert not osrv.run_by_systemd()
+
+
+def test_a_hung_server_of_ours_is_stopped_and_one_that_isnt_ours_is_left(env, monkeypatch):
+    clock = Clock()
+    sup = _sup(clock)
+    stopped = []
+    monkeypatch.setattr(osrv, "processes", lambda: [(111, ["openrgb"]), (222, ["openrgb", "--server"])])
+    monkeypatch.setattr(osrv, "_is_ours", lambda pid: pid == 111)
+    monkeypatch.setattr(osrv, "_terminate", lambda pid, wait=5.0, group=True: stopped.append(pid) or True)
+    monkeypatch.setattr(osrv, "managed", lambda: False)
+    clock.t += 20
+    sup.tick("systemd", False)                       # first sight of it being down
+    clock.t += sup.STUCK_SEC - 1
+    sup.tick("systemd", False)
+    assert stopped == []                             # not long enough yet
+    clock.t += 2
+    sup.tick("systemd", False)
+    assert stopped == [111]                          # ours, hung: stopped; the other one (222) untouched
+    sup.tick("systemd", True)                        # reachable again: the clock starts over
+    assert sup._down_since is None

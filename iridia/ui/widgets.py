@@ -94,7 +94,8 @@ def _auto_select(lbl: Gtk.Label):
 def label(text: str = "", classes=(), wrap: bool = False, xalign: float = 0.0, selectable: bool | None = None,
           chars: int = 0, ellipsize: bool = False) -> Gtk.Label:
     """selectable: None (the default) lets you select and copy the text unless it sits in something
-    you click; True or False decides it."""
+    you click; True or False decides it. A selectable label shows no text cursor and takes no keyboard
+    focus: you drag or double-click to select, nothing blinks."""
     lbl = Gtk.Label(label=text, xalign=xalign)
     # A long line of help text wraps instead of holding the window wide.
     wrap = wrap or (len(text) > 60 and not ellipsize and not chars and bool({"small", "tiny", "faint"} & set(classes)))
@@ -106,8 +107,11 @@ def label(text: str = "", classes=(), wrap: bool = False, xalign: float = 0.0, s
     if ellipsize:
         lbl.set_ellipsize(Pango.EllipsizeMode.END)
     lbl.set_selectable(selectable is not False)
-    if selectable is None:
-        lbl.connect("realize", _auto_select)       # where it sits is only known once it's shown
+    if selectable is not False:
+        lbl.set_focusable(False)                       # no caret when you click it
+        lbl.set_cursor_from_name("default")            # and the pointer stays an arrow, not a text cursor
+        if selectable is None:
+            lbl.connect("realize", _auto_select)       # where it sits is only known once it's shown
     for c in classes:
         lbl.add_css_class(c)
     return lbl
@@ -527,6 +531,103 @@ class Chevron(Gtk.DrawingArea):
         cr.line_to(0, 2.5 * k)
         cr.line_to(5 * k, -2.5 * k)
         cr.stroke()
+
+
+class LedMap(Gtk.DrawingArea):
+    """The room as on the Layout page: every strip's LEDs as dots where they sit. Paint over dots to pick
+    LEDs, or start on a lit one and paint to drop them. `strips` is a list of (key, points, hidden, lit):
+    one entry per drawn strip (a clone is drawn too, with its original's key), the position of each LED,
+    which are left out of the drawing, and the set of picked LEDs. on_edit(key, add, first, last) comes
+    with 1-based, inclusive LED numbers, once per run of painted LEDs."""
+
+    def __init__(self, strips, on_edit):
+        super().__init__(hexpand=True)
+        self.on_edit = on_edit
+        self.dots = [(key, i, p) for key, pts, hid, _lit in strips for i, p in enumerate(pts) if not hid[i]]
+        self.lit = {(key, i) for key, _p, _h, lit in strips for i in lit}
+        xs, ys = [d[2][0] for d in self.dots] or [0], [d[2][1] for d in self.dots] or [0]
+        self._x0, self._y0 = min(xs), min(ys)
+        self._w, self._h = max(max(xs) - self._x0, 1.0), max(max(ys) - self._y0, 1.0)
+        gaps = []
+        for _key, pts, hid, _l in strips:
+            gaps += [math.dist(a, b) for a, b, ha, hb in zip(pts, pts[1:], hid, hid[1:]) if not (ha or hb) and a != b]
+        self._gap = sorted(gaps)[len(gaps) // 2] if gaps else 16.0
+        self.set_content_height(int(max(90, min(420, 760 * self._h / self._w))))
+        self._paint = None                      # (set of (key, LED) painted so far, adding)
+        self._last = None
+        self.set_draw_func(self._draw)
+        themed(self)
+        g = Gtk.GestureDrag()
+        g.connect("drag-begin", self._begin)
+        g.connect("drag-update", self._move)
+        g.connect("drag-end", self._end)
+        self.add_controller(g)
+        self.set_cursor_from_name("crosshair")
+
+    def _view(self, w, h):
+        pad = 14
+        s = min((w - 2 * pad) / self._w, (h - 2 * pad) / self._h)
+        return s, (w - self._w * s) / 2, (h - self._h * s) / 2
+
+    def _px(self, p, v):
+        s, ox, oy = v
+        return ox + (p[0] - self._x0) * s, oy + (p[1] - self._y0) * s
+
+    def _hit(self, x, y):
+        v = self._view(self.get_width(), self.get_height())
+        reach = max(self._gap * v[0] * 0.8, 8.0)
+        best, bd = None, reach
+        for key, i, p in self.dots:
+            d = math.dist(self._px(p, v), (x, y))
+            if d <= bd:
+                best, bd = (key, i), d
+        return best
+
+    def _touch(self, x, y):
+        if self._paint is None:
+            return
+        # sample along the stroke, so a quick drag doesn't skip dots
+        x0, y0 = self._last or (x, y)
+        steps = max(1, int(math.dist((x0, y0), (x, y)) / 4))
+        for k in range(1, steps + 1):
+            hit = self._hit(x0 + (x - x0) * k / steps, y0 + (y - y0) * k / steps)
+            if hit:
+                self._paint[0].add(hit)
+        self._last = (x, y)
+        self.queue_draw()
+
+    def _begin(self, _g, x, y):
+        hit = self._hit(x, y)
+        self._paint = None if hit is None else (set(), hit not in self.lit)
+        self._start, self._last = (x, y), None
+        self._touch(x, y)
+
+    def _move(self, _g, dx, dy):
+        self._touch(self._start[0] + dx, self._start[1] + dy)
+
+    def _end(self, *_a):
+        paint, self._paint = self._paint, None
+        self.queue_draw()
+        if not paint:
+            return
+        from iridia import notifyflash
+        by_key = {}
+        for key, i in paint[0]:
+            by_key.setdefault(key, []).append(i)
+        for key, leds in by_key.items():
+            for t in notifyflash.targets_for(key[0], key[1], leds):         # runs of neighbouring LEDs
+                self.on_edit(key, paint[1], t["start"], t["end"])
+
+    def _draw(self, _a, cr, w, h):
+        v = self._view(w, h)
+        r = max(2.5, min(6.0, self._gap * v[0] * 0.4))
+        painted, adding = self._paint or (set(), False)
+        for key, i, p in self.dots:
+            on = adding if (key, i) in painted else (key, i) in self.lit
+            cr.set_source_rgb(*rgb("PRIMARY" if on else "OUTLINE"))
+            x, y = self._px(p, v)
+            cr.arc(x, y, r, 0, 6.2832)
+            cr.fill()
 
 
 class Animator:
@@ -1494,6 +1595,43 @@ class Snackbar(Gtk.Revealer):
         self._hide()
         if self._action:
             self._action()
+
+
+class Notice(Gtk.Revealer):
+    """A bar at the bottom of the window that stays until it's dismissed in code: text, then buttons."""
+
+    def __init__(self):
+        super().__init__(transition_type=Gtk.RevealerTransitionType.SLIDE_UP, transition_duration=220,
+                         halign=Gtk.Align.CENTER, valign=Gtk.Align.END)
+        self._lbl = label("", ("body",), wrap=True, chars=48)
+        self._lbl.set_justify(Gtk.Justification.CENTER)
+        self._lbl.set_xalign(0.5)
+        self._buttons = hbox(6)
+        self._buttons.set_halign(Gtk.Align.CENTER)
+        box = vbox(8)
+        box.add_css_class("notice")
+        box.append(self._lbl)
+        box.append(self._buttons)
+        self.set_child(box)
+        self._text = None
+
+    def show(self, text: str, actions: list, key=None):
+        """actions: [(label, callable)]. Shown again with the same text and key does nothing; key says what the
+        buttons act on."""
+        sig = (text, key, tuple(a[0] for a in actions))
+        if sig != self._text:
+            self._text = sig
+            self._lbl.set_label(text)
+            while (ch := self._buttons.get_first_child()) is not None:
+                self._buttons.remove(ch)
+            for i, (name, fn) in enumerate(actions):
+                self._buttons.append(button(name, None, "filled small" if i == 0 else "text small", fn))
+        self.set_transition_duration(220 if motion() else 0)
+        self.set_reveal_child(True)
+
+    def hide(self):
+        self._text = None
+        self.set_reveal_child(False)
 
 
 # ------------------------------------------------------------ colour helpers

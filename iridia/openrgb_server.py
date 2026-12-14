@@ -296,6 +296,17 @@ def processes() -> list[tuple[int, list[str]]]:
     return out
 
 
+def _is_ours(pid: int) -> bool:
+    """An OpenRGB that Iridia started: the one in its pid file, or one inside its systemd unit. Never someone else's."""
+    if pid == read_pid():
+        return True
+    try:
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8", errors="replace") as f:
+            return UNIT_NAME in f.read()
+    except OSError:
+        return False
+
+
 def running(exclude=()) -> bool:
     """An OpenRGB process (other than the pids in exclude) is running."""
     return any(pid not in exclude for pid, _ in processes())
@@ -615,6 +626,7 @@ class Supervisor:
     STABLE_SEC = 120.0          # alive this long: earlier crashes are forgiven
     OTHERS_TTL = 60.0           # how long the (slow-ish) other-starter scan is trusted
     UNIT_RETRY_SEC = 60.0
+    STUCK_SEC = 120.0           # unreachable this long with OpenRGB of ours still there: it hung, start it afresh
 
     def __init__(self, clock=time.monotonic):
         self._clock = clock
@@ -629,6 +641,7 @@ class Supervisor:
         self._others = (None, [])           # (checked at, result)
         self._said = ""
         self._unit_tried = 0.0
+        self._down_since = None             # when the server was first not reachable (None while it is)
         self.last_action = ""
         if self.pid:
             self.last_action = f"reusing OpenRGB pid {self.pid}"
@@ -667,6 +680,12 @@ class Supervisor:
                     self._died(now)
             elif self.pid and self.failures and now - self._started_at > self.STABLE_SEC:
                 self.failures = 0
+        if reachable:
+            self._down_since = None
+        elif self._down_since is None:
+            self._down_since = now
+        elif method in ("systemd", "daemon") and now - self._down_since > self.STUCK_SEC and now - self._born > self.GRACE_SEC:
+            self._unstick(method, now)
         if method == "systemd":
             return self._tick_unit(now, reachable)
         if method != "daemon":
@@ -697,6 +716,26 @@ class Supervisor:
             return None
         self.spawn(cmd, "OpenRGB isn't reachable")
 
+    def _unstick(self, method: str, now):
+        """The server has been unreachable for a long while, yet an OpenRGB of ours is still around: it hung (it
+        also keeps the unit from starting, which won't run beside another OpenRGB). Stop it so a fresh one starts.
+        An OpenRGB that isn't ours (the window, a server you started) is never touched."""
+        self._down_since = now                  # whatever happens, wait a full round before the next try
+        mine = [pid for pid, _argv in processes() if _is_ours(pid)]
+        if not mine:
+            return
+        logger.warning(f"OpenRGB (pid {', '.join(map(str, mine))}) started by Iridia hasn't answered for "
+                       f"{self.STUCK_SEC:.0f}s: stopping it so a fresh one can start")
+        with self._lock:
+            for pid in mine:
+                _terminate(pid, group=False)
+            if self.pid in mine:
+                self._forget()
+            self._unit_tried = 0.0
+            self.gave_up = False
+            self._next_try = 0.0
+            self.last_action = "restarted a hung OpenRGB"
+
     def _tick_unit(self, now, reachable):
         if reachable or not managed() or now - self._born < self.GRACE_SEC:
             return
@@ -711,6 +750,11 @@ class Supervisor:
         self.last_action = f"started {UNIT_NAME}" if ok else f"couldn't start {UNIT_NAME}"
         logger.info(f"OpenRGB isn't reachable: {self.last_action}"
                     + ("" if ok else f" ({(r.stderr if r else '').strip()})"))
+        if ok and running():                    # the unit skips itself beside another OpenRGB, so say what's in the way
+            self._say("OpenRGB isn't reachable, but an OpenRGB process runs, so Iridia's server wasn't started "
+                      "(two would fight over the hardware). If it's the window, turn on its SDK server (SDK Server "
+                      "tab, Start Server). One of Iridia's own that hangs is stopped after "
+                      f"{self.STUCK_SEC:.0f}s.", logging.WARNING)
 
     def _forget(self):
         self.pid, self._proc = None, None

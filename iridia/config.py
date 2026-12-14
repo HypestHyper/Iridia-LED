@@ -55,6 +55,22 @@ DEFAULT_CONFIG = {
         "night_pause": False,       # night mode: stop animations
         "night_slow": False         # night mode: run them at half speed
     },
+    "canvas": {
+        "enabled": False,           # play clips over the Layout: each LED shows the pixel it sits on
+        "follow_brightness": True,  # off: the strips' own Manual brightness, not the monitor's
+        "follow_strips": {},        # {zone key: bool}: strips that differ from follow_brightness
+        "bright_strips": {},        # {zone key: 0-100}: a strip's brightness while it doesn't follow the monitor
+        "locked": False,            # clips can't be moved or resized
+        "layers": [],               # {"id", "item", "x", "y", "w", "speed", "hue", "sat", "bright", "blend", ...}
+        "source": {},               # {zone key: id of the drawn strip whose place gives its colours}; default: the original
+        "average": 0.35,            # 0 to 1: how wide an area of the pattern each LED averages
+        "smooth": 0.5,              # 0 to 1: how much the colours are eased from one frame to the next
+        "layout": "",               # which layout the clips lie on: "" is the Layout page's own, else a copy's id
+        "layouts": [],              # the canvas's own copies of the layout: {"id", "name"}
+        "presets": [],              # saved setups: {"id", "name", "layout", "layers", "follow_brightness"}
+        "preset": "",               # the one last applied
+        "screens": {}               # the last place and settings of each screen layer, for when it comes back
+    },
     "updates": {
         "check": True,              # look for a new version when the daemon or the window starts
         "notify": True,             # desktop notification when there is one

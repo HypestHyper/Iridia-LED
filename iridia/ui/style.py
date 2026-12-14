@@ -68,7 +68,7 @@ label > selection, text > selection, entry > text > selection {{ background: alp
 .rail > button:hover {{ background: alpha({ON_SURFACE}, 0.06); color: {ON_SURFACE}; }}
 .rail > button:active {{ border-radius: 20px; }}
 /* M3 rail: the active indicator is a full pill in the primary container colour */
-.rail > button:checked {{ background: {PRIMARY_CONTAINER}; color: {ON_PRIMARY_CONTAINER}; }}
+.rail > button:checked {{ background: {PRIMARY_CONTAINER}; color: {ON_PRIMARY_CONTAINER}; font-weight: 700; }}   /* emphasized: the selected item */
 .rail > button:checked:hover {{ background: {PRIMARY_CONTAINER}; }}
 .rail > button:checked .icon {{ color: {ON_PRIMARY_CONTAINER}; font-variation-settings: "FILL" 1, "wght" 500, "opsz" 24; }}
 /* the new-version dot on Updates: small, in the accent, with a ring of the rail's background so it
@@ -80,13 +80,13 @@ label > selection, text > selection, entry > text > selection {{ background: alp
 
 /* ---------- Home: the backlight ---------- */
 .display-s {{ font-size: 24px; font-weight: 800; }}
-.thumb {{ border-radius: 14px; }}
+.thumb {{ border-radius: 12px; }}
 expander.plain-expander title > label {{ color: {ON_SURFACE_VARIANT}; font-weight: 500; }}
 
 /* ---------- navigation: connected button group, selected item morphs ----------
    Radii are real half-heights (not 999px): GTK interpolates radius transitions per corner,
    and huge radii made pressed buttons swell oddly at one corner. */
-.tabbar {{ background: {SURFACE_CONTAINER_LOW}; border-radius: 24px; padding: 4px; }}
+.tabbar {{ background: {SURFACE_CONTAINER_LOW}; border-radius: 28px; padding: 4px; }}
 .tabbar > button {{ background: transparent; color: {ON_SURFACE_VARIANT}; border: none; box-shadow: none;
   border-radius: 20px; padding: 0 18px; min-height: 40px; font-weight: 600;
   transition: background-color 220ms {EASE_STD}, border-radius 220ms {EASE_STD}, color 200ms; }}
@@ -201,8 +201,8 @@ menubutton.flat-menu > button:hover {{ background: alpha({ON_SURFACE}, 0.08); }}
 .zone-header {{ border-radius: 20px; }}
 .hero {{ background: {PRIMARY_CONTAINER}; color: {ON_PRIMARY_CONTAINER}; border-radius: 32px; padding: 20px 24px; }}
 .hero .dim {{ color: {ON_PRIMARY_CONTAINER}; opacity: 0.8; }}
-.panel {{ background: {SURFACE_CONTAINER}; border-radius: 24px; }}
-.canvas-frame {{ background: {SURFACE_CONTAINER_LOW}; border-radius: 24px; }}
+.panel {{ background: {SURFACE_CONTAINER}; border-radius: 28px; }}
+.canvas-frame {{ background: {SURFACE_CONTAINER_LOW}; border-radius: 28px; }}
 .floating-toolbar {{ background: {SURFACE_CONTAINER_HIGHEST}; border-radius: 28px; padding: 6px;
   box-shadow: 0 4px 16px rgba(0,0,0,0.35); }}
 .divider {{ background: {OUTLINE_VARIANT}; min-height: 1px; }}
@@ -237,11 +237,12 @@ spinbutton button {{ min-height: 30px; min-width: 26px; padding: 0; background: 
 spinbutton button:hover {{ background: {SURFACE_BRIGHT}; }}
 spinbutton > text {{ background: transparent; }}
 textview.log, textview.log text {{ background: {SURFACE_CONTAINER_HIGHEST}; font-family: monospace; font-size: 12px; }}
-textview.log {{ border-radius: 14px; padding: 10px; }}
+textview.log {{ border-radius: 12px; padding: 10px; }}
 
 dropdown > button, combobox > button {{ background: {SURFACE_CONTAINER_HIGHEST}; color: {ON_SURFACE}; border-radius: 12px;
   min-height: 38px; padding: 0 12px; font-weight: 500; }}
 dropdown > button:hover {{ background: {SURFACE_BRIGHT}; }}
+dropdown.medium > button {{ min-height: 48px; padding: 0 22px; border-radius: 16px; }}
 popover > contents, popover.menu > contents {{ background: {SURFACE_CONTAINER_HIGH}; color: {ON_SURFACE};
   border-radius: 16px; padding: 6px; box-shadow: 0 6px 18px rgba(0,0,0,0.4); }}
 popover > arrow {{ background: {SURFACE_CONTAINER_HIGH}; }}
@@ -272,6 +273,8 @@ scrollbar slider:hover {{ background: {OUTLINE}; }}
 tooltip {{ background: {INVERSE_SURFACE}; color: {INVERSE_ON_SURFACE}; border-radius: 8px; }}
 tooltip * {{ color: {INVERSE_ON_SURFACE}; }}
 
+.notice {{ background: {SURFACE_CONTAINER_HIGH}; color: {ON_SURFACE}; border: 1px solid alpha({PRIMARY}, 0.55);
+  border-radius: 16px; padding: 12px 18px; margin: 18px; box-shadow: 0 6px 20px rgba(0,0,0,0.35); }}
 .snackbar {{ background: {INVERSE_SURFACE}; color: {INVERSE_ON_SURFACE}; border-radius: 14px; padding: 12px 16px;
   margin: 18px; box-shadow: 0 6px 20px rgba(0,0,0,0.45); }}
 .snackbar button {{ color: {INVERSE_PRIMARY}; background: transparent; min-height: 32px; }}

@@ -181,3 +181,50 @@ def test_a_failed_try_is_cleaned_up_before_the_next(monkeypatch):
     monkeypatch.setattr(F.time, "sleep", lambda s: setattr(w, "_gen", 99))
     w._run("kde", 5)
     assert "cleaned" in calls
+
+
+def test_a_canvas_look_names_a_preset_and_puts_nothing_on_the_strips():
+    look = S.clean_look({"kind": "canvas", "preset": "ab12"})
+    assert look == {"kind": "canvas", "preset": "ab12"}
+    assert S.overlay(look) is None
+    assert S.clean_scene({"name": "Game", "look": look})["look"]["preset"] == "ab12"
+
+
+def test_a_scene_for_apps_can_be_only_while_fullscreen():
+    st = S.clean({"enabled": True, "scenes": [
+        {"id": "aaaa", "name": "Game", "when": "apps", "apps": ["mpv"], "fs_only": True, "look": {"kind": "off"}},
+        {"id": "bbbb", "name": "Any", "when": "apps", "apps": ["mpv"], "look": {"kind": "off"}}]})
+    assert st["scenes"][0]["fs_only"] is True and st["scenes"][1]["fs_only"] is False
+    assert S.pick(st, "mpv", False) == ("bbbb",)                   # in front, not fullscreen: only the plain one
+    assert S.pick(st, "mpv", True) == ("aaaa", "bbbb")
+    assert S.pick(st, "firefox", True) == ()                       # another app fullscreen doesn't count for it
+
+
+def test_open_windows_are_read_from_each_desktops_own_answer(tmp_path, monkeypatch):
+    assert F.hypr_classes([{"class": "kitty", "mapped": True}, {"class": "x", "mapped": False}, "junk"]) == ["kitty"]
+    tree = {"nodes": [{"app_id": "foot", "pid": 1, "nodes": []},
+                      {"nodes": [{"window_properties": {"class": "Steam"}, "pid": 2}], "floating_nodes": [
+                          {"app_id": "mpv", "pid": 3}]}]}
+    assert sorted(F.sway_classes(tree)) == ["Steam", "foot", "mpv"]
+    d = tmp_path / "applications"
+    d.mkdir()
+    (d / "a.desktop").write_text("[Desktop Entry]\nType=Application\nName=Firefox\nExec=/usr/bin/firefox %u\n"
+                                 "StartupWMClass=firefox\n[Desktop Action x]\nName=Other\n")
+    (d / "b.desktop").write_text("[Desktop Entry]\nType=Application\nName=Mpv\nExec=env X=1 mpv --x %f\n")
+    (d / "c.desktop").write_text("[Desktop Entry]\nType=Application\nName=Hidden\nExec=hid\nNoDisplay=true\n")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_DIRS", str(tmp_path / "nowhere"))
+    assert F.desktop_apps() == {"firefox": "Firefox", "mpv": "Mpv"}
+
+
+def test_steam_games_are_found_by_id_and_by_title(tmp_path):
+    proc = tmp_path / "proc"
+    for pid, args in (("5", b"reaper\0SteamLaunch\0AppId=3058630\0--\0game\0"), ("6", b"gamescope\0-f\0")):
+        (proc / pid).mkdir(parents=True)
+        (proc / pid / "cmdline").write_bytes(args)
+    assert F.steam_games(str(proc)) == {"steam_app_3058630"}
+    lib = tmp_path / "steamapps"
+    lib.mkdir()
+    (lib / "appmanifest_3058630.acf").write_text('"AppState"\n{\n\t"appid"\t\t"3058630"\n\t"name"\t\t"Assetto Corsa EVO"\n}\n')
+    assert F.steam_title("steam_app_3058630", [str(lib)]) == "Assetto Corsa EVO"
+    assert F.steam_title("firefox", [str(lib)]) == "" and F.steam_title("steam_app_1", [str(lib)]) == ""

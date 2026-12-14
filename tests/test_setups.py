@@ -71,3 +71,36 @@ def test_a_setup_name_cant_reach_outside_the_setups_folder(tmp_path):
     assert s.rename("../config", "Moved") and os.path.exists(f"{d}/config.json")
     assert s.load("../config") and s.export_to("../config", str(tmp_path / "out.json"))
     assert not os.path.exists(tmp_path / "out.json")
+
+
+def test_canvas_layout_copies_go_in_and_out_of_a_setup(tmp_path):
+    s = Setups(str(tmp_path))
+    d = tmp_path / "canvas-layouts"
+    d.mkdir()
+    (d / "ab12cd34.json").write_text('{"strips": []}')
+    (d / "notes.json").write_text("{}")
+    (tmp_path / "config.json").write_text("{}")
+    data = s.capture("x")
+    assert data["canvas_layouts"] == {"ab12cd34": {"strips": []}}
+    (d / "ab12cd34.json").write_text('{"strips": [1]}')
+    (d / "deadbeef.json").write_text("{}")
+    assert s.restore(data) is None
+    assert (d / "ab12cd34.json").read_text().strip().replace(" ", "").replace("\n", "") == '{"strips":[]}'
+    assert not (d / "deadbeef.json").exists() and (d / "notes.json").exists()
+
+
+def test_library_patterns_are_backed_up_and_only_missing_ones_restored(tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "aabbccdd.gif").write_bytes(b"GIF-A")
+    (lib / "aabbccdd.png").write_bytes(b"PNG-A")
+    (lib / "library.json").write_text('{"items": [{"id": "aabbccdd", "name": "A", "file": "aabbccdd.gif"}]}')
+    s = Setups(str(tmp_path / "cfg"), lib_dir=str(lib))
+    data = s.capture("x")
+    (lib / "aabbccdd.gif").unlink()
+    (lib / "aabbccdd.png").unlink()
+    (lib / "library.json").write_text('{"items": [{"id": "11223344", "name": "B", "file": "11223344.gif"}]}')
+    assert s.restore(data) is None
+    assert (lib / "aabbccdd.gif").read_bytes() == b"GIF-A" and (lib / "aabbccdd.png").read_bytes() == b"PNG-A"
+    import json
+    assert sorted(i["id"] for i in json.loads((lib / "library.json").read_text())["items"]) == ["11223344", "aabbccdd"]

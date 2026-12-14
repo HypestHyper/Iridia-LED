@@ -3,7 +3,8 @@
 A setup is one JSON file in ~/.config/iridia/setups/ holding copies of:
 config.json (devices, zones, patterns, brightness, night mode, sleep, ...),
 layout.json, wallpaper_colors.json (your picks per wallpaper), custom_colors.json,
-palette.json, gui.json (window font and motion) and every calibration profile.
+palette.json, gui.json (window font and motion), every calibration profile and the canvas's layout copies
+and the canvas library's pattern files (a restore only adds the ones that are missing).
 
 Loading a setup first saves the current state as an automatic backup
 (setups/.backups/, the newest few are kept), so a wrong load can be undone.
@@ -13,17 +14,23 @@ was, so files and calibration profiles that didn't exist then are removed. Older
 write what they hold.
 """
 
+import base64
 import json
 import os
+import re
 import tempfile
 import time
 
 from iridia.calibration import valid_name
+from iridia.canvas import LIB_DIR
 import builtins
 
 CONFIG_DIR = os.path.expanduser("~/.config/iridia")
 FILES = ("config.json", "layout.json", "wallpaper_colors.json", "custom_colors.json", "palette.json", "gui.json")
 KEEP_BACKUPS = 5
+_LIB_FILE = re.compile(r"^[0-9a-f]{8}\.[a-z0-9]{2,5}$")        # a pattern's file or thumbnail in the library
+_LAYOUT_ID = re.compile(r"^[0-9a-f]{8}$")           # the canvas's layout copies: <id>.json
+_LAYOUT_FILE = re.compile(r"^[0-9a-f]{8}\.json$")
 
 
 def _atomic_write(path: str, data):
@@ -59,8 +66,11 @@ def _read_json(path: str):
 
 
 class Setups:
-    def __init__(self, config_dir: str = CONFIG_DIR, version: str = ""):
+    def __init__(self, config_dir: str = CONFIG_DIR, version: str = "", lib_dir: str | None = None):
         self.config_dir = config_dir
+        # the canvas's pattern files: only for the real config folder, unless a test points elsewhere
+        self.lib_dir = lib_dir if lib_dir is not None else (
+            LIB_DIR if os.path.abspath(config_dir) == os.path.abspath(CONFIG_DIR) else None)
         self.folder = os.path.join(config_dir, "setups")
         self.backups = os.path.join(self.folder, ".backups")
         self.version = version
@@ -82,8 +92,62 @@ class Setups:
                         cal[fn[:-5]] = data
         except OSError:
             pass
+        lay_dir = os.path.join(self.config_dir, "canvas-layouts")        # the canvas's own copies of the layout
+        lays = {}
+        try:
+            for fn in sorted(os.listdir(lay_dir)):
+                data = _read_json(os.path.join(lay_dir, fn)) if _LAYOUT_FILE.match(fn) else None
+                if data is not None:
+                    lays[fn[:-5]] = data
+        except OSError:
+            pass
         return {"iridia_setup": 1, "name": name, "saved": time.strftime("%Y-%m-%d %H:%M"),
-                "app_version": self.version, "complete": True, "files": files, "calibration": cal}
+                "app_version": self.version, "complete": True, "files": files, "calibration": cal,
+                "canvas_layouts": lays, "canvas_library": self._capture_library()}
+
+    def _capture_library(self) -> dict:
+        """The canvas library: its index and the pattern files (base64), so a restore brings the patterns back."""
+        out: dict = {}
+        index = _read_json(os.path.join(self.lib_dir, "library.json")) if self.lib_dir else None
+        if not isinstance(index, dict):
+            return out
+        files = {}
+        for item in index.get("items") or []:
+            for fn in (item.get("file"), f"{item.get('id')}.png"):
+                path = os.path.join(self.lib_dir, str(fn))
+                if _LIB_FILE.match(str(fn)) and os.path.isfile(path):
+                    try:
+                        with open(path, "rb") as f:
+                            files[fn] = base64.b64encode(f.read()).decode()
+                    except OSError:
+                        pass
+        return {"index": index, "files": files}
+
+    def _restore_library(self, lib):
+        """Put back the patterns that are missing; the ones in the library now stay as they are."""
+        if not self.lib_dir or not isinstance(lib, dict) or not isinstance(lib.get("index"), dict):
+            return
+        os.makedirs(self.lib_dir, exist_ok=True)
+        files = lib.get("files") if isinstance(lib.get("files"), dict) else {}
+        now = _read_json(os.path.join(self.lib_dir, "library.json"))
+        now = now if isinstance(now, dict) else {"items": []}
+        have = {i.get("id") for i in now.get("items") or []}
+        for item in lib["index"].get("items") or []:
+            fn = str(item.get("file"))
+            if item.get("id") in have or not _LIB_FILE.match(fn) or fn not in files:
+                continue
+            try:
+                raw = base64.b64decode(files[fn])
+                thumb = f"{item['id']}.png"
+                with open(os.path.join(self.lib_dir, fn), "wb") as f:
+                    f.write(raw)
+                if thumb in files and _LIB_FILE.match(thumb):
+                    with open(os.path.join(self.lib_dir, thumb), "wb") as f:
+                        f.write(base64.b64decode(files[thumb]))
+            except (OSError, ValueError, KeyError):
+                continue
+            now.setdefault("items", []).append(item)
+        _atomic_write(os.path.join(self.lib_dir, "library.json"), now)
 
     def restore(self, data: dict) -> str | None:
         """Write a captured setup back to the config folder."""
@@ -111,6 +175,19 @@ class Setups:
                 extra = []
             for f in extra:
                 _remove(os.path.join(cal_dir, f))
+        self._restore_library(data.get("canvas_library"))
+        lays = {n: d for n, d in (data.get("canvas_layouts") or {}).items()
+                if _LAYOUT_ID.match(n) and isinstance(d, dict)}
+        lay_dir = os.path.join(self.config_dir, "canvas-layouts")
+        for n, d in lays.items():
+            _atomic_write(os.path.join(lay_dir, f"{n}.json"), d)
+        if exact:
+            try:
+                gone = [f for f in os.listdir(lay_dir) if _LAYOUT_FILE.match(f) and f[:-5] not in lays]
+            except OSError:
+                gone = []
+            for f in gone:
+                _remove(os.path.join(lay_dir, f))
         return None
 
     # ------------------------------------------------------------ named setups

@@ -90,6 +90,9 @@ class Client:
     def set_zone_invert(self, device: str, zone: str, enabled: bool) -> dict:
         return self._ipc.send({"cmd": "set_zone_invert", "device": device, "zone": zone, "enabled": enabled})
 
+    def set_zone_range_remap(self, device: str, zone: str, enabled: bool) -> dict:
+        return self._ipc.send({"cmd": "set_zone_range_remap", "device": device, "zone": zone, "enabled": enabled})
+
     def set_zone_gamma(self, device: str, zone: str, enabled: bool) -> dict:
         return self._ipc.send({"cmd": "set_zone_gamma", "device": device, "zone": zone, "enabled": enabled})
 
@@ -161,6 +164,39 @@ class Client:
         """Lock and idle: lock, idle (keep/dim/off), idle_minutes, dim, test (seconds), or nothing to ask."""
         return self._ipc.send(dict(kw, cmd="session"))
 
+    def set_canvas(self, **kw) -> dict:
+        """Canvas settings: enabled, follow_brightness, locked."""
+        return self._ipc.send(dict(kw, cmd="set_canvas"))
+
+    def canvas_layer(self, **kw) -> dict:
+        """A clip on the canvas: action add (item), update (id, fields), remove, raise or lower (id)."""
+        return self._ipc.send(dict(kw, cmd="canvas_layer"))
+
+    def canvas_layout(self, **kw) -> dict:
+        """The canvas's own layouts: action create (name, source), use, rename or delete (id)."""
+        return self._ipc.send(dict(kw, cmd="canvas_layout"))
+
+    def canvas_preset(self, **kw) -> dict:
+        """Canvas presets: action save (name), update, apply, rename or delete (id)."""
+        return self._ipc.send(dict(kw, cmd="canvas_preset"))
+
+    def canvas_import(self, **kw) -> dict:
+        """Add a video or GIF to the library: path, gif (convert it), keep (the original too), name."""
+        return self._ipc.send(dict(kw, cmd="canvas_import"))
+
+    def canvas_screen(self, on: bool, source: str | None = None) -> dict:
+        """Follow the screen (all of them on the canvas, or one: source "screen", "screen2" or "screen3")."""
+        return self._ipc.send({"cmd": "canvas_screen", "on": on, **({"source": source} if source else {})})
+
+    def canvas_rename(self, id: str, name: str) -> dict:
+        return self._ipc.send({"cmd": "canvas_rename", "id": id, "name": name})
+
+    def canvas_delete(self, id: str) -> dict:
+        return self._ipc.send({"cmd": "canvas_delete", "id": id})
+
+    def canvas_frame(self) -> dict:
+        return self._ipc.send({"cmd": "canvas_frame"})
+
     def notify(self, **kw) -> dict:
         """Notification flashes: enabled, targets, effect, color, hex, urgent_red, duration, apps,
         app_list, dnd, night_quiet, forget, test, or nothing to ask."""
@@ -178,6 +214,10 @@ class Client:
     def favorites(self, **kw) -> dict:
         """Favourites tiles: set (the whole list), add (a tile), remove (a tile id), or nothing to ask."""
         return self._ipc.send(dict(kw, cmd="favorites"))
+
+    def open_apps(self) -> dict:
+        """The apps with a window open now (or running, where the desktop won't say): {how, apps}."""
+        return self._ipc.send({"cmd": "open_apps"})
 
     def scenes(self, **kw) -> dict:
         """Scenes: enabled, set_scene, remove_scene, move_scene, scene_on, look, set_app, remove_app,

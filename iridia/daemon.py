@@ -2,11 +2,15 @@
 
 import copy
 import logging
+import math
 import os
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
+import uuid
 from typing import Any
 
 from watchdog.observers import Observer
@@ -17,6 +21,8 @@ from iridia.logutil import setup_logging, MEMORY as LOG_MEMORY
 from iridia.wallpaper import WallpaperDetector
 from iridia.colors import ColorExtractor, resolve_colors, normalize_hex
 from iridia.customcolors import CustomColors
+from iridia import canvas
+from iridia import layout as lay_mod
 from iridia.wallcache import WallpaperColorCache
 from iridia.calibration import Profiles, valid_name
 from iridia.palette import Palette
@@ -42,6 +48,8 @@ def _num(v, default, lo, hi):
         return default
     return max(lo, min(hi, v))
 
+
+CANVAS_FADE_IN = 1.2                                  # seconds a canvas takes to come in over a strip
 
 class ZoneNotFound(ValueError):
     """A command named a zone the device doesn't have; answered as a normal error reply."""
@@ -100,6 +108,8 @@ def clean_zone_cfg(z: dict) -> dict:
         br = [0, 100]
     lo, hi = _num(br[0], 0, 0, 100), _num(br[1], 100, 0, 100)
     out["brightness_range"] = [min(lo, hi), max(lo, hi)]
+    if "range_remap" in z and not isinstance(z["range_remap"], bool):
+        out.pop("range_remap", None)
     out["gamma_value"] = _num(z.get("gamma_value", 2.2), 2.2, 0.1, 10.0)
     if not isinstance(z.get("display_name", ""), str):
         out.pop("display_name", None)
@@ -248,9 +258,12 @@ class Daemon:
         self._on_demand_power: dict = {}          # ... whose power button was just pressed: name -> on
         self.focuswatch = None
         self._scene_ovs: list = []                # [(zone keys or None for all, overlay)], first wins
+        self._canvas_seen: dict[str, float] = {}      # when each strip last showed a canvas frame (monotonic)
         self._scene_shown: tuple = ()             # ids of the scenes showing (a keybind's overlay wins)
         self._scene_delay = scenes.Delay()
         self._scene_try = None                    # (scene, until): Try it
+        self._scene_canvas = None                 # the preset a scene has put on the canvas
+        self._scene_canvas_prev = None            # how the canvas was before it
         self._scene_soon = False                  # a look is about to come on or go: tick sooner
         self._notify_events: list[tuple] = []     # (app, urgent) from the watcher thread, not handled yet
         self._notify_lock = threading.Lock()
@@ -326,6 +339,9 @@ class Daemon:
 
         # animations (see animations.py and animator.py)
         self._animator = Animator(self._send_frames)
+        self.canvas = canvas.Canvas(self._canvas_ready)
+        self._canvas_import: dict | None = None     # {"name", "error"} while a clip is being added
+        self._canvas_room = (0.0, 0.0, 1.0, 1.0)     # the Layout's corners, found when the video plays
         self._anim_keys: set = set()      # zones the animator sends (unless paused for a moment)
         self._anim_jobs: dict[str, tuple] = {}    # key -> (signature, Job)
         self._static_rgb: dict[str, list] = {}    # key -> what the static path shows on that zone
@@ -539,7 +555,8 @@ class Daemon:
             else:
                 self._scene_try = None
         ovs = [(None if sc["targets"] == ["*"] else frozenset(sc["targets"]), scenes.overlay(sc["look"]))
-               for sc in showing]
+               for sc in showing if sc["look"]["kind"] != "canvas"]
+        self._scene_canvas_update(next((sc["look"]["preset"] for sc in showing if sc["look"]["kind"] == "canvas"), None))
         if shown != self._scene_shown:
             if not shown:
                 self.logger.info("Scene off: back to normal")
@@ -551,6 +568,31 @@ class Daemon:
             self._scene_ovs = ovs
             self._last_sent = {}
             self._needs_update = True
+
+    def _scene_canvas_update(self, preset_id):
+        """A scene wants the canvas on a preset (or no longer does): put it there, and put it back as it was when
+        the scene ends. Kept in memory: if the daemon restarts in the middle of a scene, the preset stays."""
+        if preset_id == self._scene_canvas:
+            return
+        with self.config.lock:
+            cur = self._canvas_cfg()
+            pre = next((p for p in cur["presets"] if p["id"] == preset_id), None) if preset_id else None
+            if pre is not None:
+                canvas.keep_in_preset(cur, preset_id)
+                if self._scene_canvas is None:
+                    self._scene_canvas_prev = dict(canvas.snapshot(cur), enabled=cur["enabled"], preset=cur["preset"])
+                canvas.apply_preset(cur, pre)
+            elif self._scene_canvas_prev is not None:
+                canvas.keep_in_preset(cur)
+                canvas.remember_screens(cur)
+                prev, self._scene_canvas_prev = self._scene_canvas_prev, None
+                cur.update(prev)
+            else:
+                self._scene_canvas = preset_id if pre else None
+                return
+            self._scene_canvas = preset_id if pre is not None else None
+            self.config.set("canvas", cur)
+        self._canvas_changed()
 
     def _scenes_status(self) -> dict:
         w = self.focuswatch
@@ -1065,6 +1107,7 @@ class Daemon:
     def _shutdown(self):
         self._stopping.set()
         self._animator.stop()
+        self.canvas.stop()
         self.logger.info("Shutting down")
         if self.sleepwatch:
             self.sleepwatch.stop()
@@ -1461,11 +1504,13 @@ class Daemon:
         added_devs = {}
         for dev in new:
             if dev["zones"] and swarm(dev):
-                # a zone per feature or key (a Logitech mouse under OpenRGB 1.1): not a light, added off and hidden
-                zones = {z["name"]: dict(fresh(1), hidden=True) for z in dev["zones"]}
-                added_devs[dev["name"]] = {"enabled": False, "zones": zones, "swarm_checked": True}
-                self.logger.info(f"Found new device '{dev['name']}' with {len(zones)} one-LED zones; "
-                                 "added switched off (it is probably not a light)")
+                # a zone per feature or key (a Logitech mouse under OpenRGB 1.1): not a light, added ignored
+                swarm_cfg = {"enabled": False, "zones": {z["name"]: fresh(1) for z in dev["zones"]},
+                             "swarm_ignored": True}
+                self._set_ignored(swarm_cfg, True)
+                added_devs[dev["name"]] = swarm_cfg
+                self.logger.info(f"Found new device '{dev['name']}' with {len(dev['zones'])} one-LED zones; "
+                                 "added ignored (it is probably not a light)")
             elif dev["zones"]:
                 # Zones OpenRGB reports with 0 LEDs (an ARGB header nobody has sized yet) are
                 # added switched off, so they show up and can be sized from the window.
@@ -2880,6 +2925,11 @@ class Daemon:
         keys, seen = set(), set()
         flash_on = set(self._flash.ranges) if self._flash is not None else set()
         flash_keys = set()
+        ccfg = self._canvas_cfg()
+        canvas_on = self.canvas.sync(ccfg)
+        if canvas_on:
+            self._canvas_room = self._canvas_box()
+            caspects = self.canvas.aspects()
         if connected:
             real = {d["name"]: [z["name"] for z in d["zones"]]
                     for d in self.openrgb.list_devices() + self.netlights.list_devices()}
@@ -2898,6 +2948,12 @@ class Daemon:
                         continue                    # not Iridia's right now, or only when changed
                     key = self._zone_key(dev, zn)
                     zc = clean_zone_cfg(raw)
+                    if canvas_on:
+                        cpts = self._canvas_points(key, zc["led_count"])
+                        cplan = canvas.plan(cpts[0], self._canvas_room, ccfg["layers"], caspects, key) if cpts else None
+                        if cplan:                   # a clip covers some of its LEDs: the strip is the canvas's
+                            plan.append((dev, zn, key, zc, "canvas", cplan))
+                            continue
                     anim = self._zone_animation(key, zc)
                     still = anim is None and not (zone_sections.has_effects(zc["sections"])
                                                   and self._strip_type(dev, zn, zc) != "single")
@@ -2918,6 +2974,16 @@ class Daemon:
                 xs = [p for pts, sp in items for p in animations.layout_positions(pts, g[1], sp)]
                 extents[g] = (min(xs), max(1.0, max(xs) - min(xs) + 1)) if xs else None
             for dev, zn, key, zc, anim, pts in plan:
+                if anim == "canvas":
+                    sig = repr((zc, pts, ccfg, self._canvas_room, self.config.color_mode,
+                                self._real_zone_size(dev, zn)))
+                    old = self._anim_jobs.get(key)
+                    job = old[1] if old and old[0] == sig else self._canvas_job(dev, zn, key, zc, pts, ccfg)
+                    self._anim_jobs[key] = (sig, job)
+                    seen.add(key)
+                    keys.add(key)
+                    jobs_by_dev.setdefault(dev, []).append(job)
+                    continue
                 if anim == "flash":
                     job = self._flash_job(dev, zn, key, zc)
                     self._anim_jobs[key] = ("flash", job)
@@ -2963,6 +3029,350 @@ class Daemon:
         self._anim_keys = keys
         rate = 0.5 if (self._night_active and s["night_slow"]) else 1.0
         self._animator.set_jobs(jobs_by_dev, s["fps"], rate)
+
+    def _canvas_cfg(self) -> dict:
+        return canvas.clean_config(self.config.get("canvas"))
+
+    def _canvas_ready(self):
+        """A clip finished loading: the strips it covers can switch over."""
+        self._needs_update = True
+        self._wake.set()
+
+    def _canvas_layout(self):
+        """The layout the clips lie on: the Layout page's, or one of the canvas's own copies. Read again
+        when its file changes."""
+        path = canvas.layout_file(self._canvas_cfg()["layout"], lay_mod.PATH)
+        try:
+            stamp = os.path.getmtime(path)
+        except OSError:
+            return None
+        cache = getattr(self, "_canvas_lay", None)
+        if cache is None or cache[0] != path or cache[1] != stamp:
+            cache = self._canvas_lay = (path, stamp, lay_mod.Layout(path))
+        return cache[2]
+
+    def _canvas_points(self, key: str, n: int):
+        """(points of each LED as sent, LED spacing) on the canvas's layout, or None."""
+        lay = self._canvas_layout()
+        pick = self._canvas_cfg()["source"].get(key)        # a clone can be the one that gives the colours
+        strips = [s for s in lay.strips if s["zone"] == key] if lay else []
+        strip = next((s for s in strips if s["id"] == pick), None) or next((s for s in strips if not s["clone"]), None)
+        if strip is None or n <= 0:
+            return None
+        return lay_mod.led_points(strip, n), strip["segments"][0]["spacing"]
+
+    def _canvas_box(self):
+        """The room: the corners of every LED drawn on the canvas's layout (its clones too)."""
+        xs, ys = [], []
+        lay = self._canvas_layout()
+        for s, n in lay_mod.shown(lay.strips if lay else [], self.config.devices_view, clones=True):
+            gone = lay_mod.hidden_path(s, n)
+            for i, p in enumerate(lay_mod.led_points(s, n)):
+                if not gone[lay_mod.path_at_led(s, n, i)]:
+                    xs.append(p[0])
+                    ys.append(p[1])
+        return (min(xs), min(ys), max(xs), max(ys)) if xs else (0.0, 0.0, 1.0, 1.0)
+
+    def _canvas_default(self, zc: dict, n: int) -> list:
+        """What the LEDs no pattern reaches show: the strip's own pattern and colours."""
+        hexes = resolve_colors(zc.get("pattern_colors", [0]), self._extracted_colors) or \
+            [self._extracted_colors[0] if self._extracted_colors else "642107"]
+        base = self.patterns.generate(PatternGenerator.normalize(zc.get("pattern", "solid")), hexes, n,
+                                      params=zc.get("pattern_params") or {}) or [hexes[0]] * n
+        return [animations.hex_to_rgb(c) for c in base]
+
+    def _canvas_job(self, dev: str, zn: str, key: str, zc: dict, assignment: dict, ccfg: dict) -> Job:
+        """A strip showing the clips over it: the pixels under its LEDs, corrected like any other colours."""
+        layers, follow = ccfg["layers"], ccfg["follow_brightness"]
+        correct = self._rgb_corrector(zc)
+        n = zc["led_count"]
+        real_n = self._real_zone_size(dev, zn) or n
+        follow = ccfg["follow_strips"].get(key, follow)
+        own = zc if follow else dict(zc, brightness_sync=False)    # off: the strip's own Manual brightness
+        if not follow and key in ccfg["bright_strips"]:                # or the one it has on the canvas
+            own["manual_brightness"] = ccfg["bright_strips"][key]
+        smooth, average = ccfg["smooth"], ccfg["average"]
+        pts = self._canvas_points(key, n)
+        spacing = pts[1] if pts else 16.6                        # the LEDs' distance apart on the canvas's layout
+        tau = smooth * 0.35                                      # seconds an LED takes to catch up with its colour
+        last = {"t": None, "rgb": None}
+        fresh = {"t": None}
+
+        def frame(clock: float):
+            frames = self.canvas.frames(smooth > 0, self._extracted_colors)
+            if not frames or self._anim_blocked(dev, zn, key):
+                return None
+            ov = self._ov(key) or {}
+            b = ov["bright"] if ov.get("bright") is not None else self._brightness_now(key, own)
+            sig = canvas.blur_sigmas(layers, self._canvas_room, self.canvas.aspects(), frames, spacing, average)
+            rgb = canvas.render(n, assignment, layers, frames, self._canvas_default(zc, n), sig)   # the rest keep the strip's own colours
+            now = time.monotonic()
+            if tau > 0 and last["rgb"] is not None and now - last["t"] < 1.0:
+                a = 1.0 - math.exp(-(now - last["t"]) / tau)
+                rgb = [(round(p[0] + (c[0] - p[0]) * a), round(p[1] + (c[1] - p[1]) * a), round(p[2] + (c[2] - p[2]) * a))
+                       for p, c in zip(last["rgb"], rgb)]
+            last["t"], last["rgb"] = now, rgb
+            if fresh["t"] is None:                           # coming in (not just edited): fade in from the strip's own look
+                fresh["t"] = now if now - self._canvas_seen.get(key, -9.0) > 2.0 else now - CANVAS_FADE_IN
+            self._canvas_seen[key] = now
+            mix = min(1.0, (now - fresh["t"]) / CANVAS_FADE_IN)
+            if mix < 1.0:
+                mix = mix * mix * (3 - 2 * mix)
+                base = self._canvas_default(zc, n)
+                rgb = [tuple(round(b_ + (c - b_) * mix) for b_, c in zip(bp, cp)) for bp, cp in zip(base, rgb)]
+            return self._finish_rgb(key, dev, zn, zc, correct(rgb, b))
+        return Job(key, dev, zn, real_n, frame, "canvas")
+
+    @_config_locked
+    def _cmd_set_canvas(self, req: dict) -> dict:
+        cur = self._canvas_cfg()
+        for k in ("enabled", "follow_brightness", "locked"):
+            if k in req:
+                if not isinstance(req[k], bool):
+                    return {"ok": False, "error": f"{k} must be true or false"}
+                cur[k] = req[k]
+        if "source" in req:
+            src = req["source"]
+            if not isinstance(src, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in src.items()):
+                return {"ok": False, "error": "source must map a strip to the id of the one that gives its colours"}
+            cur["source"] = src
+        if "follow_strips" in req:
+            if not isinstance(req["follow_strips"], dict) or not all(isinstance(v, bool) for v in req["follow_strips"].values()):
+                return {"ok": False, "error": "follow_strips must map a strip to true or false"}
+            cur["follow_strips"] = canvas.clean_follow(req["follow_strips"])
+        if "bright_strips" in req:
+            raw = req["bright_strips"]
+            if not isinstance(raw, dict) or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in raw.values()):
+                return {"ok": False, "error": "bright_strips must map a strip to a number from 0 to 100"}
+            cur["bright_strips"] = canvas.clean_bright(raw)
+        if "average" in req:
+            if isinstance(req["average"], bool) or not isinstance(req["average"], (int, float)):
+                return {"ok": False, "error": "average must be a number from 0 to 1"}
+            cur["average"] = min(1.0, max(0.0, float(req["average"])))
+        if "smooth" in req:
+            if isinstance(req["smooth"], bool) or not isinstance(req["smooth"], (int, float)):
+                return {"ok": False, "error": "smooth must be a number from 0 to 1"}
+            cur["smooth"] = min(1.0, max(0.0, float(req["smooth"])))
+        self.config.set("canvas", cur)
+        return self._canvas_changed()
+
+    @_config_locked
+    def _cmd_canvas_layout(self, req: dict) -> dict:
+        """The canvas's own copies of the layout: create (name, source), use, rename, delete (id)."""
+        cur = self._canvas_cfg()
+        action, lid = req.get("action"), req.get("id")
+        known = {x["id"]: x for x in cur["layouts"]}
+        if action == "create":
+            name = canvas.clean_name(req.get("name"))
+            source = str(req.get("source") or "")
+            if not name:
+                return {"ok": False, "error": "a layout needs a name"}
+            if len(known) >= 20:
+                return {"ok": False, "error": "20 layouts at most"}
+            if source and source not in known:
+                return {"ok": False, "error": "no such layout to copy"}
+            new = uuid.uuid4().hex[:8]
+            os.makedirs(canvas.LAYOUT_DIR, exist_ok=True)
+            src = canvas.layout_file(source, lay_mod.PATH)
+            if os.path.isfile(src):
+                shutil.copy2(src, canvas.layout_file(new, ""))
+            else:
+                lay_mod.Layout(canvas.layout_file(new, "")).save()
+            cur["layouts"].append({"id": new, "name": name})
+            cur["layout"] = new
+        elif action == "use":
+            if lid and lid not in known:
+                return {"ok": False, "error": "no such layout"}
+            cur["layout"] = lid or ""                                 # a layout only says where the strips are
+        elif lid not in known:
+            return {"ok": False, "error": "no such layout"}
+        elif action == "rename":
+            known[lid]["name"] = canvas.clean_name(req.get("name")) or known[lid]["name"]
+        elif action == "delete":
+            cur["layouts"] = [x for x in cur["layouts"] if x["id"] != lid]
+            if cur["layout"] == lid:
+                cur["layout"] = ""                                    # the patterns stay
+            for p in cur["presets"]:
+                if p["layout"] == lid:
+                    p["layout"] = ""
+            try:
+                os.remove(canvas.layout_file(lid, ""))
+            except OSError:
+                pass
+        else:
+            return {"ok": False, "error": "action must be create, use, rename or delete"}
+        self.config.set("canvas", cur)
+        return self._canvas_changed()
+
+    @_config_locked
+    def _cmd_canvas_preset(self, req: dict) -> dict:
+        """Saved setups of the canvas: save (name), update, apply, rename, delete (id)."""
+        cur = self._canvas_cfg()
+        action, pid = req.get("action"), req.get("id")
+        pre = next((p for p in cur["presets"] if p["id"] == pid), None)
+        if action == "save":
+            name = canvas.clean_name(req.get("name"))
+            if not name:
+                return {"ok": False, "error": "a preset needs a name"}
+            if len(cur["presets"]) >= 30:
+                return {"ok": False, "error": "30 presets at most"}
+            pre = canvas.clean_preset(dict(canvas.snapshot(cur), id=uuid.uuid4().hex[:8], name=name))
+            cur["presets"].append(pre)
+            cur["preset"] = pre["id"]
+        elif pre is None:
+            return {"ok": False, "error": "no such preset"}
+        elif action == "update":
+            pre.update(canvas.snapshot(cur))
+            cur["preset"] = pre["id"]
+        elif action == "apply":
+            canvas.keep_in_preset(cur, pid)
+            canvas.apply_preset(cur, pre)
+        elif action == "rename":
+            pre["name"] = canvas.clean_name(req.get("name")) or pre["name"]
+        elif action == "delete":
+            cur["presets"] = [p for p in cur["presets"] if p["id"] != pid]
+            cur["preset"] = "" if cur["preset"] == pid else cur["preset"]
+        else:
+            return {"ok": False, "error": "action must be save, update, apply, rename or delete"}
+        self.config.set("canvas", cur)
+        return self._canvas_changed()
+
+    def _canvas_changed(self) -> dict:
+        self._last_sent = {}
+        self._needs_update = True
+        self._wake.set()
+        return {"ok": True}
+
+    @_config_locked
+    def _cmd_canvas_layer(self, req: dict) -> dict:
+        """add (item), update (id and fields), remove, raise or lower one layer."""
+        cur = self._canvas_cfg()
+        layers, action, lid = cur["layers"], req.get("action"), req.get("id")
+        i = next((k for k, x in enumerate(layers) if x["id"] == lid), None)
+        if action == "add":
+            if canvas.get_item(str(req.get("item"))) is None:
+                return {"ok": False, "error": "that pattern isn't in the library"}
+            if canvas.is_screen(str(req.get("item"))) and any(x["item"] == req["item"] for x in layers):
+                return {"ok": False, "error": "that screen is on the canvas already"}
+            if len(layers) >= 12:
+                return {"ok": False, "error": "12 patterns at most"}
+            made = canvas.get_item(req["item"]) or {}
+            layers.append(canvas.clean_layer(dict({"palette": made.get("palette")}, **(req.get("fields") or {}),
+                                                  id=uuid.uuid4().hex[:8], item=req["item"])))
+            cur["enabled"] = True
+        elif i is None:
+            return {"ok": False, "error": "no such pattern on the canvas"}
+        elif action == "remove":
+            canvas.remember_screens(cur)
+            del layers[i]
+        elif action in ("raise", "lower"):
+            j = i + (1 if action == "raise" else -1)
+            if 0 <= j < len(layers):
+                layers[i], layers[j] = layers[j], layers[i]
+        elif action == "update":
+            fields = req.get("fields")
+            if not isinstance(fields, dict):
+                return {"ok": False, "error": "fields must be an object"}
+            moving = {"x", "y", "w", "rot", "crop"} & set(fields)
+            if moving and (cur["locked"] or layers[i]["locked"]) and fields.get("locked") is not False:
+                return {"ok": False, "error": "that pattern is locked"}
+            layers[i] = canvas.clean_layer(dict(layers[i], **{k: v for k, v in fields.items() if k != "id"}))
+        else:
+            return {"ok": False, "error": "action must be add, update, remove, raise or lower"}
+        self.config.set("canvas", cur)
+        return self._canvas_changed()
+
+    @_config_locked
+    def _cmd_canvas_screen(self, req: dict) -> dict:
+        """Follow the screen (on: true) or stop following it (false). A screen is a pattern that fills the room;
+        turning it off hides it, which stops the capture. source picks one of the three screens; without it,
+        on shows the ones on the canvas (or the first), and off hides them all."""
+        if not isinstance(req.get("on"), bool):
+            return {"ok": False, "error": "on must be true or false"}
+        source = req.get("source")
+        if source is not None and source not in canvas.SCREENS:
+            return {"ok": False, "error": "source must be one of " + ", ".join(canvas.SCREENS)}
+        cur = self._canvas_cfg()
+        layers = cur["layers"]
+        mine = [x for x in layers if (x["item"] == source if source else canvas.is_screen(x["item"]))]
+        if req["on"]:
+            from iridia.screencast import available
+            if not available():
+                return {"ok": False, "error": "following the screen needs GStreamer and PyGObject"}
+            if mine:
+                for x in mine:
+                    x["hidden"] = False
+            else:
+                if len(layers) >= 12:
+                    return {"ok": False, "error": "12 patterns at most"}
+                item = source or canvas.SCREEN
+                put = cur["screens"].get(item) or dict(canvas.fit_layer(self._canvas_box(), 16 / 9, True))
+                layers.append(canvas.clean_layer(dict(put, id=uuid.uuid4().hex[:8], item=item, blend=False,
+                                                      hidden=False)))
+            cur["enabled"] = True
+        else:
+            for x in mine:
+                x["hidden"] = True
+        self.config.set("canvas", cur)
+        return self._canvas_changed()
+
+    def _cmd_canvas_import(self, req: dict) -> dict:
+        """Add a video or GIF to the library, in the background (converting can take a while)."""
+        if self._canvas_import is not None and not self._canvas_import.get("error"):
+            return {"ok": False, "error": "already adding one"}
+        path, name = req.get("path"), str(req.get("name") or "")
+        if not isinstance(path, str) or not path:
+            return {"ok": False, "error": "path is required"}
+        job = self._canvas_import = {"name": name or os.path.basename(path), "error": ""}
+
+        def work():
+            try:
+                item = canvas.import_clip(path, name, to_gif=req.get("gif") is not False,
+                                          keep_original=req.get("keep") is True, palette=req.get("palette"))
+            except (ValueError, OSError, subprocess.SubprocessError) as e:
+                job["error"] = str(e)
+                self.logger.warning(f"Canvas import: {e}")
+                return
+            self._canvas_import = None
+            if req.get("add", True):
+                self._cmd_canvas_layer({"action": "add", "item": item["id"]})
+            self.logger.info(f"Canvas: added {item['name']} ({item['bytes'] // 1024} KB)")
+        threading.Thread(target=work, daemon=True, name="iridia-canvas-import").start()
+        return {"ok": True}
+
+    def _cmd_canvas_rename(self, req: dict) -> dict:
+        if not canvas.rename_item(str(req.get("id") or ""), req.get("name")):
+            return {"ok": False, "error": "no such pattern, or no name given"}
+        return {"ok": True}
+
+    def _cmd_canvas_delete(self, req: dict) -> dict:
+        item = str(req.get("id"))
+        with self.config.lock:
+            cur = self._canvas_cfg()
+            cur["layers"] = [x for x in cur["layers"] if x["item"] != item]
+            self.config.set("canvas", cur)
+        if not canvas.remove_item(item):
+            return {"ok": False, "error": "no such pattern"}
+        return self._canvas_changed()
+
+    def _canvas_status(self) -> dict:
+        state = self.canvas.status()
+        cfg = self._canvas_cfg()
+        pre = next((p for p in cfg["presets"] if p["id"] == cfg["preset"]), None)
+        changed = bool(pre) and canvas.snapshot(cfg) != {k: pre[k] for k in ("layout", "layers", "follow_brightness", "follow_strips", "bright_strips", "source", "smooth", "average")}
+        for layer in cfg["layers"]:
+            layer.update(state.get(layer["id"], {"running": False, "loading": False, "error": "", "size": None}))
+        return dict(cfg, available=canvas.available(), library=canvas.library(), lib_dir=canvas.LIB_DIR,
+                    importing=self._canvas_import, layout_file=canvas.layout_file(cfg["layout"], lay_mod.PATH),
+                    live_layout=lay_mod.PATH, preset_changed=changed)
+
+    def _cmd_canvas_frame(self) -> dict:
+        """The playing frames, small, for the window's preview."""
+        import base64
+        frames = self.canvas.frames(False, self._extracted_colors)
+        return {"ok": True, "box": list(self._canvas_box()),
+                "layers": [{"id": lid, "size": list(sz), "frame": base64.b64encode(fr).decode()}
+                           for lid, (fr, sz) in frames.items()]}
 
     def _static_job(self, dev: str, zn: str) -> Job:
         """A zone that doesn't animate on a device that does: its static colours, so the whole
@@ -3214,8 +3624,9 @@ class Daemon:
         invert = zcfg.get("invert_brightness", False)
         if invert:
             brightness = 100 - brightness
-        scaled = int(brightness * (range_max - range_min) / 100 + range_min)
-        return max(range_min, min(range_max, scaled))
+        if zcfg.get("range_remap"):                  # stretch the monitor's 0-100 across the range
+            brightness = brightness * (range_max - range_min) / 100 + range_min
+        return int(max(range_min, min(range_max, brightness)))    # else: a floor and a ceiling
 
     @staticmethod
     def _scale_level(hex_color: str, f: float) -> str:
@@ -3329,6 +3740,8 @@ class Daemon:
             return self._cmd_set_zone_manual_brightness(req)
         if cmd == "set_zone_brightness_range":
             return self._cmd_set_zone_brightness_range(req)
+        if cmd == "set_zone_range_remap":
+            return self._cmd_set_zone_range_remap(req)
         if cmd == "set_zone_invert":
             return self._cmd_set_zone_invert(req)
         if cmd == "set_zone_gamma":
@@ -3384,6 +3797,10 @@ class Daemon:
             return self._cmd_set_zone_animation(req)
         if cmd == "scenes":
             return self._cmd_scenes(req)
+        if cmd == "open_apps":
+            from iridia.focuswatch import open_apps
+            how, apps, titles = open_apps()
+            return {"ok": True, "how": how, "apps": apps, "titles": titles}
         if cmd == "netlights":
             return self._cmd_netlights(req)
         if cmd == "looks":
@@ -3392,6 +3809,24 @@ class Daemon:
             return self._cmd_favorites(req)
         if cmd == "set_zones":
             return self._cmd_set_zones(req)
+        if cmd == "set_canvas":
+            return self._cmd_set_canvas(req)
+        if cmd == "canvas_layer":
+            return self._cmd_canvas_layer(req)
+        if cmd == "canvas_layout":
+            return self._cmd_canvas_layout(req)
+        if cmd == "canvas_preset":
+            return self._cmd_canvas_preset(req)
+        if cmd == "canvas_import":
+            return self._cmd_canvas_import(req)
+        if cmd == "canvas_screen":
+            return self._cmd_canvas_screen(req)
+        if cmd == "canvas_rename":
+            return self._cmd_canvas_rename(req)
+        if cmd == "canvas_delete":
+            return self._cmd_canvas_delete(req)
+        if cmd == "canvas_frame":
+            return self._cmd_canvas_frame()
         if cmd == "animations":
             return self._cmd_animations(req)
         if cmd == "test_colors":
@@ -3786,6 +4221,7 @@ class Daemon:
             **self._session_status(),
             **self._notify_status(),
             **self._scenes_status(),
+            "canvas": self._canvas_status(),
             "sensors": self.sensors.values(),
             "sleep_watch": bool(self.sleepwatch and self.sleepwatch.available),
             "sleep_lights_off": bool(self.config.get("sleep.lights_off", True)),
@@ -3855,6 +4291,16 @@ class Daemon:
             self._needs_update = True
         return {"ok": True}
 
+    @staticmethod
+    def _set_ignored(dev: dict, on: bool):
+        """The flags that make a device ignored (or not) on the device and each of its zones."""
+        for target in [z for z in (dev.get("zones") or {}).values() if isinstance(z, dict)] + [dev]:
+            for flag in ("hands_off", "hidden") + (("ignored",) if target is dev else ()):
+                if on:
+                    target[flag] = True
+                else:
+                    target.pop(flag, None)
+
     @_config_locked
     def _cmd_set_device_ignored(self, req: dict[str, Any]) -> dict[str, Any]:
         """Ignore a whole device: nothing is sent to it, it's hidden, and it isn't reported missing."""
@@ -3863,14 +4309,7 @@ class Daemon:
         dev = devices.get(name)
         if not isinstance(dev, dict):
             return {"ok": False, "error": f"device '{name}' not found"}
-        for target in [z for z in (dev.get("zones") or {}).values() if isinstance(z, dict)] + [dev]:
-            for flag in ("hands_off", "hidden", "ignored"):
-                if flag == "ignored" and target is not dev:
-                    continue
-                if on:
-                    target[flag] = True
-                else:
-                    target.pop(flag, None)
+        self._set_ignored(dev, on)
         self.config.set("devices", devices)
         self._device_missing_since.pop(name, None)
         self._last_sent = {}
@@ -4112,25 +4551,24 @@ class Daemon:
                         for zc in zones.values()))
 
     def _migrate_swarms(self):
-        """A device that came in as dozens of one-LED zones is switched off and its zones hidden, once:
-        the Devices tab can switch it back on, and it no longer shows as 'can't see'."""
+        """A device that came in as dozens of one-LED zones is switched off and ignored, once:
+        'Use again' on the Devices tab brings it back, and it no longer shows as 'can't see'."""
         with self.config.lock:
             devices = self.config.get("devices", {})
             if not isinstance(devices, dict):
                 return
             changed = []
             for name, dev in devices.items():
-                if not isinstance(dev, dict) or "swarm_checked" in dev:
+                if not isinstance(dev, dict) or "swarm_ignored" in dev or "swarm_checked" in dev:   # checked by 1.4.9 too
                     continue
                 if self._swarm_cfg(dev):
                     dev["enabled"] = False
-                    for zc in dev["zones"].values():
-                        zc["hidden"] = True
+                    self._set_ignored(dev, True)
                     changed.append(f"{name} ({len(dev['zones'])})")
-                dev["swarm_checked"] = True
+                dev["swarm_ignored"] = True
             self.config.set("devices", devices)
         if changed:
-            self.logger.info(f"Switched off devices that list many one-LED zones (not strips): {', '.join(changed)}")
+            self.logger.info(f"Ignoring devices that list many one-LED zones (not strips): {', '.join(changed)}")
 
     @_config_locked
     def _migrate_patterns(self):
@@ -4223,6 +4661,7 @@ class Daemon:
         "brightness_range": lambda v: (isinstance(v, list) and len(v) == 2 and
                                        all(isinstance(x, int) and 0 <= x <= 100 for x in v) and v[0] < v[1]),
         "invert_brightness": lambda v: isinstance(v, bool),
+        "range_remap": lambda v: isinstance(v, bool),
         "gamma_correction": lambda v: isinstance(v, bool),
     }
 
@@ -4433,6 +4872,16 @@ class Daemon:
         if dev not in self.config.devices:
             return {"ok": False, "error": f"device '{dev}' not found"}
         self.config.set(self._zone_config_path(dev, zone, "brightness_range"), [range_min, range_max])
+        self._needs_update = True
+        return {"ok": True}
+
+    def _cmd_set_zone_range_remap(self, req: dict) -> dict:
+        dev, zone, enabled = req.get("device"), req.get("zone"), req.get("enabled")
+        if dev not in self.config.devices:
+            return {"ok": False, "error": f"device '{dev}' not found"}
+        if not isinstance(enabled, bool):
+            return {"ok": False, "error": "enabled must be true or false"}
+        self.config.set(self._zone_config_path(dev, zone, "range_remap"), enabled)
         self._needs_update = True
         return {"ok": True}
 

@@ -22,7 +22,7 @@ from iridia.ui.widgets import (Chevron, DualRange, Dropdown, Group, QuickColors,
 ZONE_FIELDS_DEFAULT = {
     "enabled": True, "hands_off": False, "led_count": 20, "pattern": "solid", "mode": "full",
     "pattern_colors": [0], "brightness_sync": False, "manual_brightness": 100,
-    "brightness_range": [0, 100], "invert_brightness": False, "gamma_correction": False,
+    "brightness_range": [0, 100], "range_remap": False, "invert_brightness": False, "gamma_correction": False,
     "pattern_params": {}, "calibration_profile": "WS2812B", "animation": None,
 }
 
@@ -128,6 +128,9 @@ class GlobalClient:
 
     def set_zone_invert(self, d, z, v):
         return self._c.set_all("invert_brightness", v)
+
+    def set_zone_range_remap(self, d, z, v):
+        return self._c.set_all("range_remap", v)
 
     def set_zone_gamma(self, d, z, v):
         return self._c.set_all("gamma_correction", v)
@@ -512,6 +515,10 @@ class ZoneCard(Gtk.Box):
         rng = self.cfg.get("brightness_range", [0, 100])
         self._range = DualRange(rng[0], rng[1], lambda a, b: self._autosave("range", self._on_range, 400))
         r2.append(self._range)
+        row2, self._remap = switch_row(_("Stretch"), self.cfg.get("range_remap", False), self._on_remap)
+        row2.set_tooltip_text(_("Off: the strip follows the monitor but never goes below the first number or above "
+                                "the second. On: the monitor's 0 to 100% is stretched across the range."))
+        r2.append(row2)
         adv.append(r2)
         r3 = hbox(24)
         row3, self._invert = switch_row(_("Invert (bias lighting)"), self.cfg.get("invert_brightness", False),
@@ -1247,6 +1254,9 @@ class ZoneCard(Gtk.Box):
     def _on_invert(self, v):
         self._call(self.client.set_zone_invert, self.device_name, self.zone_name, v)
 
+    def _on_remap(self, v):
+        self._call(self.client.set_zone_range_remap, self.device_name, self.zone_name, v)
+
     def _on_gamma(self, v):
         self._call(self.client.set_zone_gamma, self.device_name, self.zone_name, v)
 
@@ -1348,6 +1358,7 @@ class ZoneCard(Gtk.Box):
             br = zcfg.get("brightness_range", [0, 100])
             self._range.set(br[0], br[1])
         self._invert.set_value(zcfg.get("invert_brightness", False))
+        self._remap.set_value(zcfg.get("range_remap", False))
         self._gamma.set_value(zcfg.get("gamma_correction", False))
         if hasattr(self, "_sess_ignore"):
             self._sess_ignore.set_value(bool(zcfg.get("session_ignore")))

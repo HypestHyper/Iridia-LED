@@ -76,7 +76,7 @@ For every zone, every time something changes:
 3. **Pattern.** One color per LED (Solid, Gradient, Segments...). One-color strips are always solid.
 4. **Correction.** Palette snaps each LED, Calibrated maps it through the profile; exact colors skip
    this step.
-5. **Brightness.** From the monitor (mapped onto the zone's range, inverted for bias lighting) or the
+5. **Brightness.** From the monitor (inverted for bias lighting, then kept between the zone's floor and ceiling) or the
    manual value, capped by night mode, or a keybind's brightness. Gamma, when on.
 6. **Power limit**, **color order** and **RGBW packing** for the strip type.
 7. **Send**, only if the result differs from what was sent last.
